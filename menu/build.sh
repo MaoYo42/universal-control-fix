@@ -137,11 +137,11 @@ trap 'rm -rf "$TMPD"' EXIT
 # 否则单文件编译会把它们判成 top-level code 而拒绝 @main
 echo "  arm64…"
 swiftc -O -parse-as-library -target arm64-apple-macos12.0 \
-  -o "$TMPD/UCMenu-arm64" "$SRC_DIR/UCMenu.swift" -framework AppKit 2>&1 | head -20
+  -o "$TMPD/UCMenu-arm64" "$SRC_DIR/UCMenu.swift" -framework AppKit -framework Carbon 2>&1 | head -20
 
 echo "  x86_64…"
 swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
-  -o "$TMPD/UCMenu-x86_64" "$SRC_DIR/UCMenu.swift" -framework AppKit 2>&1 | head -20
+  -o "$TMPD/UCMenu-x86_64" "$SRC_DIR/UCMenu.swift" -framework AppKit -framework Carbon 2>&1 | head -20
 
 if [ ! -f "$TMPD/UCMenu-arm64" ] || [ ! -f "$TMPD/UCMenu-x86_64" ]; then
   echo "编译失败"

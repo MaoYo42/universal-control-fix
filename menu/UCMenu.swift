@@ -11,6 +11,7 @@
 // 编译：./build.sh
 
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -218,19 +219,25 @@ final class Controller: NSObject, NSMenuDelegate {
     var reconnecting = false
     /// 上一次渲染对应的状态指纹，用来避免每 4 秒无意义地重建整个菜单
     var lastSig = ""
+    /// 全局应急热键（⌃⌥R）：光标在 iPad 断连后被 WindowServer/VHID 锁死时盲按解救
+    var hotKeyRef: EventHotKeyRef?
+    var hotKeyHandlerRef: EventHandlerRef?
+    var hotKeyRegistered = false
 
-    override init() {
+    init(enableHotKey: Bool = true) {
         super.init()
         menu.delegate = self
         if let b = statusItem.button {
             b.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "通用控制")
             b.image?.isTemplate = true
-            b.toolTip = "通用控制 · 单击重连，右键菜单"
+            b.toolTip = "通用控制 · 单击重连，右键菜单，全局 ⌃⌥R 应急找回光标"
             // 左右键都要送到 action 里，自己分辨
             b.target = self
             b.action = #selector(handleStatusClick)
             b.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+
+        if enableHotKey { registerEmergencyHotKey() }
 
         refreshFast()
         refreshSlow()
@@ -243,6 +250,76 @@ final class Controller: NSObject, NSMenuDelegate {
         slowTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.refreshSlow()
         }
+    }
+
+    deinit {
+        if let hk = hotKeyRef { UnregisterEventHotKey(hk) }
+        if let eh = hotKeyHandlerRef { RemoveEventHandler(eh) }
+    }
+
+    // ─────────────────────── 全局应急热键 ⌃⌥R ───────────────────────
+
+    /// 使用 Carbon RegisterEventHotKey 注册系统级全局热键 ⌃⌥R：
+    /// 无需辅助功能权限、ad-hoc 重签不失效、光标被隐藏或卡死时盲按即可触发。
+    func registerEmergencyHotKey() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let statusH = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData -> OSStatus in
+                guard let userData = userData, let event = event else { return noErr }
+                var hkID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                if err == noErr && hkID.id == 1 {
+                    let ctrl = Unmanaged<Controller>.fromOpaque(userData).takeUnretainedValue()
+                    DispatchQueue.main.async { ctrl.emergencyRescueCursor() }
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            selfPtr,
+            &hotKeyHandlerRef
+        )
+        guard statusH == noErr else { return }
+
+        let hkID = EventHotKeyID(signature: 0x55434D4E, id: 1) // 'UCMN'
+        let statusK = RegisterEventHotKey(
+            UInt32(kVK_ANSI_R),
+            UInt32(controlKey | optionKey),
+            hkID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+        hotKeyRegistered = (statusK == noErr)
+    }
+
+    /// 强制解除鼠标关联锁 + 刷新主屏光标表面 + 重启卡死的 UniversalControl 释放 VHID filter
+    @objc func emergencyRescueCursor() {
+        forceRestoreCursor()
+        quickReconnect(deep: false, rescueCursor: true)
+    }
+
+    func forceRestoreCursor() {
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+        let mainID = CGMainDisplayID()
+        CGDisplayShowCursor(mainID)
+        NSCursor.unhide()
+        NSCursor.arrow.set()
+        let b = CGDisplayBounds(mainID)
+        CGWarpMouseCursorPosition(CGPoint(x: b.midX, y: b.midY))
     }
 
     // ─────────────────────── 图标点击 ───────────────────────
@@ -289,10 +366,12 @@ final class Controller: NSObject, NSMenuDelegate {
     /// deep=true 时先刷新 rapportd（修复 RPErrorDomain -6727 / 设备表失步）。
     ///
     /// 严格校验新 PID != 旧 PID，绝不假报成功。
-    func quickReconnect(deep: Bool = false) {
+    func quickReconnect(deep: Bool = false, rescueCursor: Bool = false) {
         guard !reconnecting else { return }
         reconnecting = true
-        let tipBusy = deep ? "正在深度重置（rapportd + 通用控制）…" : "正在重新握手…"
+        let tipBusy = rescueCursor
+            ? "正在应急找回光标并重连…"
+            : (deep ? "正在深度重置（rapportd + 通用控制）…" : "正在重新握手…")
         setIcon("arrow.triangle.2.circlepath", tip: tipBusy, dim: true)
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -320,6 +399,10 @@ final class Controller: NSObject, NSMenuDelegate {
 
             if !oldPid.isEmpty {
                 run("/bin/kill", ["-9", oldPid], timeout: 3)
+                if rescueCursor {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    DispatchQueue.main.async { self.forceRestoreCursor() }
+                }
             }
 
             var newPid = ""
@@ -341,11 +424,12 @@ final class Controller: NSObject, NSMenuDelegate {
 
             let ok = !newPid.isEmpty
             DispatchQueue.main.async {
+                if rescueCursor { self.forceRestoreCursor() }
                 self.reconnecting = false
                 let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
                 let t = f.string(from: Date())
                 if ok {
-                    let label = deep ? "深度重置完成" : "最近重连"
+                    let label = rescueCursor ? "已应急找回光标" : (deep ? "深度重置完成" : "最近重连")
                     self.setIcon("keyboard", tip: "通用控制 · \(label) \(t) (pid \(newPid))", dim: false)
                 } else {
                     self.setIcon("exclamationmark.triangle", tip: "通用控制 · 重连失败 \(t)（请检查系统设置）", dim: false)
@@ -539,6 +623,10 @@ final class Controller: NSObject, NSMenuDelegate {
         let re = NSMenuItem(title: "重新握手（重启通用控制）", action: #selector(doRestart), keyEquivalent: "r")
         re.target = self
         menu.addItem(re)
+
+        let rescue = NSMenuItem(title: "应急找回光标并重连（全局 ⌃⌥R）", action: #selector(emergencyRescueCursor), keyEquivalent: "")
+        rescue.target = self
+        menu.addItem(rescue)
 
         let deepRe = NSMenuItem(title: "深度重置（含 rapportd · 修 -6727）", action: #selector(doDeepRestart), keyEquivalent: "R")
         deepRe.keyEquivalentModifierMask = [.command, .shift]
@@ -812,6 +900,7 @@ func dumpState() {
     print("iPad 位置：只读，用 uc ipad 查看（命令行改不了）")
     let clickDesc = (loadCfg().clickAction == "restart") ? "直接重连（右键弹菜单）" : "打开菜单"
     print("单击图标：\(clickDesc)")
+    print("全局应急键：⌃⌥R（强制找回光标 + 重连通用控制）")
     print("uc 可执行：\(FileManager.default.isExecutableFile(atPath: ucBin) ? ucBin : "找不到")")
 }
 
@@ -846,7 +935,8 @@ struct UCMenuMain {
                 print("⚠ 有 \(n) 个 UCMenu 实例在跑，先全部退出再自检，否则菜单弹不出来")
             }
 
-            let c = Controller()
+            let c = Controller(enableHotKey: true)
+            print("全局热键注册（⌃⌥R）：\(c.hotKeyRegistered ? "成功" : "失败")")
             DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
                 print("selftest 超时（菜单没关掉）")
                 exit(2)
