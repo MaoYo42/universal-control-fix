@@ -25,6 +25,7 @@ let home = NSHomeDirectory() as NSString
 let cfgDir = home.appendingPathComponent(".config/uc")
 let cfgFile = (cfgDir as NSString).appendingPathComponent("menu.conf")
 let arrangeFile = (cfgDir as NSString).appendingPathComponent("arrange.tsv")
+let keepaliveOffFile = (cfgDir as NSString).appendingPathComponent("keepalive.noauto")
 
 func resolveUCBin() -> String {
     let candidates = [
@@ -121,6 +122,13 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 5) -> (Int32,
     return (p.terminationStatus, out)
 }
 
+/// 统计 UniversalControl 当前活跃 TCP 连接数（连着 iPad 时稳定为 4 条：SYNC/EVNT/CLIP/DRAG）
+func queryEstabCount(_ pid: String) -> Int {
+    guard !pid.isEmpty else { return 0 }
+    let (_, out) = run("/usr/sbin/lsof", ["-nP", "-a", "-p", pid, "-iTCP", "-sTCP:ESTABLISHED"], timeout: 2)
+    return out.split(separator: "\n").filter { $0.contains("ESTABLISHED") }.count
+}
+
 // ─────────────────────────── 显示器读取 ───────────────────────────
 
 func onlineDisplayIDs() -> [CGDirectDisplayID] {
@@ -191,6 +199,8 @@ func diffArrangement() -> ArrangeDiff {
 
 struct State {
     var pid = ""
+    var estabCount = 0
+    var keepaliveOn = true
     var ipad = ""
     var ledger: Date?
     var shareOn: Int?
@@ -445,6 +455,18 @@ final class Controller: NSObject, NSMenuDelegate {
         rebuild(force: true)
     }
 
+    @objc func toggleKeepalive() {
+        let targetOn = !state.keepaliveOn
+        try? FileManager.default.createDirectory(atPath: cfgDir, withIntermediateDirectories: true)
+        if targetOn {
+            try? FileManager.default.removeItem(atPath: keepaliveOffFile)
+        } else {
+            FileManager.default.createFile(atPath: keepaliveOffFile, contents: nil)
+        }
+        state.keepaliveOn = targetOn
+        rebuild(force: true)
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         menuOpen = true
         openCount += 1
@@ -469,6 +491,8 @@ final class Controller: NSObject, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async {
             let (_, pg) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 2)
             let pid = pg.split(separator: "\n").first.map(String.init) ?? ""
+            let estab = queryEstabCount(pid)
+            let kaOn = !FileManager.default.fileExists(atPath: keepaliveOffFile)
 
             var ledger: Date?
             let byhost = (home as NSString).appendingPathComponent("Library/Preferences/ByHost")
@@ -485,6 +509,8 @@ final class Controller: NSObject, NSMenuDelegate {
 
             DispatchQueue.main.async {
                 self.state.pid = pid
+                self.state.estabCount = estab
+                self.state.keepaliveOn = kaOn
                 self.state.ledger = ledger
                 self.state.arrange = diffArrangement()   // 主线程，NSScreen 安全
                 self.fastBusy = false
@@ -554,7 +580,7 @@ final class Controller: NSObject, NSMenuDelegate {
     /// 每 4 秒无条件 removeAllItems 重建十几个菜单项，虽然不泄漏，
     /// 但会白白制造对象和两次 stat 系统调用，而且会让菜单有细微抖动。
     func stateSignature() -> String {
-        var s = "\(state.pid)|\(state.ipad)|\(state.shareOn.map(String.init) ?? "-")"
+        var s = "\(state.pid)|\(state.estabCount)|\(state.keepaliveOn ? 1 : 0)|\(state.ipad)|\(state.shareOn.map(String.init) ?? "-")"
         s += "|" + state.shortcuts.sorted().joined(separator: ",")
         s += "|\(state.ledger?.timeIntervalSince1970 ?? 0)"
         s += "|\(state.arrange.hasSnapshot ? 1 : 0)"
@@ -572,11 +598,28 @@ final class Controller: NSObject, NSMenuDelegate {
         lastSig = sig
 
         menu.removeAllItems()
-        // 重连途中图标是同步箭头，别被这里的「未运行」灰显盖掉
-        if !reconnecting { statusItem.button?.appearsDisabled = state.pid.isEmpty }
+        // 重连途中图标是同步箭头，别被这里的「未运行 / 未连 iPad」灰显盖掉
         let running = !state.pid.isEmpty
+        if !reconnecting {
+            statusItem.button?.appearsDisabled = !running || state.estabCount < 4
+            if !running {
+                statusItem.button?.toolTip = "通用控制（未运行）· 单击重连，右键菜单，全局 ⌃⌥R 找回光标"
+            } else if state.estabCount >= 4 {
+                statusItem.button?.toolTip = "通用控制（已连 iPad · \(state.estabCount) 条流）· 单击重连，右键菜单，全局 ⌃⌥R 找回光标"
+            } else {
+                statusItem.button?.toolTip = "通用控制（未连 iPad · \(state.estabCount)/4 流）· 单击重连，右键菜单，全局 ⌃⌥R 找回光标"
+            }
+        }
 
-        menu.addItem(disabled(running ? "通用控制：运行中" : "通用控制：未运行"))
+        let statusLine: String
+        if !running {
+            statusLine = "通用控制：未运行"
+        } else if state.estabCount >= 4 {
+            statusLine = "通用控制：已连 iPad（\(state.estabCount) 条流）"
+        } else {
+            statusLine = "通用控制：运行中（未连 iPad · \(state.estabCount)/4 流）"
+        }
+        menu.addItem(disabled(statusLine))
         menu.addItem(disabled(state.ipad.isEmpty ? "已配对设备：未发现" : "已配对设备：\(state.ipad)"))
         if let l = state.ledger {
             let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
@@ -637,6 +680,12 @@ final class Controller: NSObject, NSMenuDelegate {
         rfItem.target = self
         rfItem.isEnabled = FileManager.default.isExecutableFile(atPath: ucBin)
         menu.addItem(rfItem)
+
+        let kaItem = NSMenuItem(title: "激进保活（5s 断连秒级自愈）",
+                                action: #selector(toggleKeepalive), keyEquivalent: "")
+        kaItem.target = self
+        kaItem.state = state.keepaliveOn ? .on : .off
+        menu.addItem(kaItem)
 
         // 单击图标的行为：默认直接重连，关掉之后单击就只是弹菜单
         let clickItem = NSMenuItem(title: "单击图标直接重连",
@@ -861,7 +910,16 @@ final class Controller: NSObject, NSMenuDelegate {
 func dumpState() {
     let (_, pg) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 3)
     let pid = pg.split(separator: "\n").first.map(String.init) ?? ""
-    print("通用控制：\(pid.isEmpty ? "未运行" : "运行中 (pid \(pid))")")
+    let estab = queryEstabCount(pid)
+    let kaOn = !FileManager.default.fileExists(atPath: keepaliveOffFile)
+    if pid.isEmpty {
+        print("通用控制：未运行")
+    } else if estab >= 4 {
+        print("通用控制：已连 iPad (pid \(pid) · \(estab) 条流)")
+    } else {
+        print("通用控制：运行中，未连 iPad (pid \(pid) · \(estab)/4 流)")
+    }
+    print("激进保活：\(kaOn ? "开启（5s 轮询）" : "已关闭")")
 
     let byhost = (home as NSString).appendingPathComponent("Library/Preferences/ByHost")
     var ledger: Date?

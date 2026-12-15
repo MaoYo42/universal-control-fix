@@ -13,7 +13,7 @@
 # 设计原则：只用系统真实机制，不模拟点击任何 UI。
 #
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 UC_BIN="/System/Library/CoreServices/UniversalControl.app/Contents/MacOS/UniversalControl"
 UC_APP="/System/Library/CoreServices/UniversalControl.app"
 
@@ -186,6 +186,27 @@ anri_state() {
     fi
   done
   echo "none|"
+}
+
+# 检查通用控制当前 ESTABLISHED TCP 连接数（连接 iPad 时为 4 条流：SYNC/EVNT/CLIP/DRAG）
+uc_estab_count() {
+  local pid; pid=$(uc_pid)
+  [ -z "$pid" ] && { echo "0"; return; }
+  lsof -nP -a -p "$pid" -iTCP -sTCP:ESTABLISHED 2>/dev/null | awk 'NR>1{c++} END{print c+0}'
+}
+
+# 读取近 20 秒内通用控制最后一次关键链路事件：connected | dropped | failed | ble_found | none
+uc_recent_event() {
+  local secs="${1:-20}"
+  [ "$secs" -lt 1 ] 2>/dev/null && secs=1
+  [ "$secs" -gt 20 ] 2>/dev/null && secs=20
+  /usr/bin/log show --last "${secs}s" --predicate 'process == "UniversalControl"' --style compact 2>/dev/null | awk '
+    /Connected, update connections:.*\(connected\)/ || /Accepting \(Connected\)/ || /Connected links changed: \[\] to/ || /Connection Ready/ { st = "connected"; next }
+    /Disconnected \(connectionControllerUpdateConfiguredDevices\)/ || /Deactivating due to idle timeout/ { st = "dropped"; next }
+    /Activation Failed/ || /Synchronization Failure/ { st = "failed"; next }
+    /Device Found SF.*iPad/ { if (st == "") st = "ble_found" }
+    END { print (st == "" ? "none" : st) }
+  '
 }
 
 # 最近 N 分钟通用控制链路事件：ble_lost|act_fail|idle_to|conn_ready|sync_fail
@@ -407,9 +428,14 @@ cmd_check() {
 
   # 通用控制进程
   if [ -n "$pid" ]; then
-    local upsuf=""
+    local upsuf="" estab
+    estab=$(uc_estab_count)
     if [ -n "$up" ]; then upsuf=" · 已运行 $up"; fi
-    printf "  %s✓%s %s运行中 · pid %s%s\n" "$GRN" "$RST" "$LD" "$pid" "$upsuf"
+    if [ "${estab:-0}" -ge 4 ] 2>/dev/null; then
+      printf "  %s✓%s %s运行中 · pid %s%s · 已连 iPad (%s 条流)\n" "$GRN" "$RST" "$LD" "$pid" "$upsuf" "$estab"
+    else
+      printf "  %s!%s %s运行中 · pid %s%s · 当前未连接 iPad (%s 条流)\n" "$YEL" "$RST" "$LD" "$pid" "$upsuf" "${estab:-0}"
+    fi
   else
     printf "  %s!%s %s未运行（按需拉起属正常；若光标跨不过去执行 uc fix）\n" "$YEL" "$RST" "$LD"
   fi
@@ -631,8 +657,9 @@ cmd_rf() {
     printf "  USB / 2.4G   USB3 外设 %s 个 · 无线接收器 %s 个\n" \
       "${usb3_cnt:-0}" "${dongle_cnt:-0}"
   fi
-  printf "  传输接口     awdl0=%s · iPad USB=%s%s\n" \
-    "$aw" "${anri_st}" "${anri_if:+ ($anri_if)}"
+  local rf_estab; rf_estab=$(uc_estab_count)
+  printf "  传输接口     awdl0=%s · iPad USB=%s%s · 活跃流=%s/4\n" \
+    "$aw" "${anri_st}" "${anri_if:+ ($anri_if)}" "${rf_estab:-0}"
   printf "  UC 链路(%sm) BLE丢失=%s · -6727失败=%s · 空闲拆链=%s · 同步失败=%s · 就绪=%s\n" \
     "$mins" "$ble_lost" "$act_fail" "$idle_to" "$sync_fail" "$conn_ready"
   printf "%s────────────────────────────────────────────────%s\n" "$DIM" "$RST"
@@ -1477,8 +1504,12 @@ cmd_watch() {
   local wake_until=0 wake_pending=0 wake_restore=0
   # 显示配置变动的 debounce
   local sig_pending="" sig_since=0 sig_from=""
-  # 智能保活：每 60 秒抽检近 2 分钟日志，仅连续出现 -6727 断链才做分级恢复，避免盲杀重置 iPad 坐标
-  local last_ka_check=0 ka_streak=0 last_ka_heal=0
+  # 激进保活状态机：
+  #   - 每轮用 lsof 极低开销检查 UniversalControl 的 ESTABLISHED TCP 流数（4=已连，0=已断）
+  #   - 每 10 秒抽检近 20 秒日志，一旦 iPad 主动踢人（Disconnected）立刻捕获，不等 60s idle timeout
+  #   - 断连后秒级自愈：先轻重置（~1s 恢复 bottom@0.51），失败升级深度重置（rapportd + UC）
+  #   - 连续失败说明 iPad 可能锁屏/拿走，自动退避到 25s / 60s；一旦检测到 iPad BLE 唤醒立刻清退避
+  local last_ka_log=0 ka_down_ticks=0 ka_fail_streak=0 last_ka_heal=0 ka_logged_up=0
 
   # 让 launchd 停止服务时能立刻退出，而不是等 sleep 跑完
   trap 'exit 0' TERM INT
@@ -1656,35 +1687,90 @@ EOF
       fi
     fi
 
-    # 智能保活：定期抽检近 2 分钟 UC 链路故障，只在明确卡死（-6727 连续失败）时分级自愈
-    if [ ! -f "$UC_NOKEEPALIVE" ] && [ "$wake_pending" != "1" ] && [ "$asleep" = "no" ] && [ -z "$last_game" ]; then
-      if [ $((now - last_ka_check)) -ge 60 ]; then
-        last_ka_check=$now
-        local lh ka_lost ka_fail ka_ready
-        lh=$(uc_link_health 2)
-        ka_lost=$(echo "$lh" | cut -d'|' -f1)
-        ka_fail=$(echo "$lh" | cut -d'|' -f2)
-        ka_ready=$(echo "$lh" | cut -d'|' -f4)
-        if [ "${ka_fail:-0}" -ge 1 ] 2>/dev/null; then
-          ka_streak=$((ka_streak + 1))
-          printf "[%s] %s⚠%s 检测到通用控制握手失败(-6727) %s 次（BLE 丢失 %s，连续第 %s 轮）\n" \
-            "$ts" "$YEL" "$RST" "$ka_fail" "$ka_lost" "$ka_streak"
-          if { [ "${ka_fail:-0}" -ge 2 ] || [ "$ka_streak" -ge 2 ]; } && [ $((now - last_ka_heal)) -ge 300 ]; then
-            printf "[%s] %s↻%s 触发分级自愈（刷新 rapportd + 重置通用控制）…" "$ts" "$CYA" "$RST"
+    # 激进保活（游戏模式期间也照常运行，只对排列/模式让路）：
+    if [ ! -f "$UC_NOKEEPALIVE" ] && [ "$wake_pending" != "1" ] && [ "$asleep" = "no" ]; then
+      local ka_estab; ka_estab=$(uc_estab_count)
+      local ka_ev="none"
+      if [ "$ka_estab" -lt 4 ] 2>/dev/null || [ $((now - last_ka_log)) -ge 10 ]; then
+        last_ka_log=$now
+        local ka_win=20
+        if [ "$last_ka_heal" -gt 0 ]; then
+          local since_heal=$((now - last_ka_heal))
+          [ "$since_heal" -lt "$ka_win" ] && ka_win=$since_heal
+        fi
+        if [ "$ka_win" -ge 1 ]; then
+          ka_ev=$(uc_recent_event "$ka_win")
+        fi
+      fi
+
+      # iPad 刚亮屏/恢复广播时立刻清掉退避冷却，第一时间抢连
+      if [ "$ka_ev" = "ble_found" ] && [ "$ka_fail_streak" -ge 3 ]; then
+        ka_fail_streak=0
+        last_ka_heal=0
+      fi
+
+      local ka_need=""
+      if [ "$ka_ev" = "dropped" ]; then
+        ka_need="iPad 主动断链"
+      elif [ "$ka_ev" = "failed" ]; then
+        ka_need="握手失败(-6727)"
+      elif [ "${ka_estab:-0}" -lt 4 ] 2>/dev/null; then
+        ka_down_ticks=$((ka_down_ticks + 1))
+        if [ "$ka_down_ticks" -ge 2 ]; then
+          ka_need="TCP 活跃流归零(${ka_estab}/4)"
+        fi
+      else
+        ka_down_ticks=0
+        if [ "$ka_fail_streak" -gt 0 ] || [ "$ka_logged_up" = "0" ]; then
+          [ "$ka_fail_streak" -gt 0 ] && printf "[%s] %s✓%s 通用控制链路已恢复在线（%s 条流）\n" "$ts" "$GRN" "$RST" "$ka_estab"
+          ka_fail_streak=0
+          ka_logged_up=1
+        fi
+      fi
+
+      if [ -n "$ka_need" ]; then
+        local ka_cd=12
+        if [ "$ka_fail_streak" -eq 1 ]; then ka_cd=15
+        elif [ "$ka_fail_streak" -ge 2 ] && [ "$ka_fail_streak" -le 3 ]; then ka_cd=25
+        elif [ "$ka_fail_streak" -ge 4 ]; then ka_cd=60
+        fi
+
+        if [ $((now - last_ka_heal)) -ge "$ka_cd" ]; then
+          local use_deep=0
+          if [ "$ka_ev" = "failed" ] || [ $((ka_fail_streak % 2)) -eq 1 ]; then
+            use_deep=1
+          fi
+
+          if [ "$use_deep" = "1" ]; then
+            printf "[%s] %s↻%s [%s] 触发激进深度自愈（rapportd + UC，第 %s 次）…" \
+              "$ts" "$CYA" "$RST" "$ka_need" $((ka_fail_streak + 1))
             local rnew unew
             rnew=$(reset_rapportd)
-            sleep 1.2
+            sleep 1.0
             unew=$(reset_uc)
-            if [ -n "$unew" ]; then
-              printf " %s✓%s rapportd=%s uc=%s\n" "$GRN" "$RST" "${rnew:-?}" "$unew"
-            else
-              printf " %s✗%s 恢复失败\n" "$RED" "$RST"
-            fi
-            last_ka_heal=$now
-            ka_streak=0
+          else
+            printf "[%s] %s↻%s [%s] 触发激进快速重连（第 %s 次）…" \
+              "$ts" "$CYA" "$RST" "$ka_need" $((ka_fail_streak + 1))
+            local unew
+            unew=$(reset_uc)
           fi
-        else
-          ka_streak=0
+
+          sleep 2.5
+          local post_estab; post_estab=$(uc_estab_count)
+          if [ -n "$unew" ] && [ "${post_estab:-0}" -ge 4 ] 2>/dev/null; then
+            printf " %s✓%s 已重连 (pid %s · %s 条流)\n" "$GRN" "$RST" "$unew" "$post_estab"
+            ka_fail_streak=0
+            ka_down_ticks=0
+            ka_logged_up=1
+          else
+            ka_fail_streak=$((ka_fail_streak + 1))
+            ka_down_ticks=0
+            printf " %s⚠%s pid=%s · 流=%s/4（iPad 可能息屏，%ss 后再试）\n" \
+              "$YEL" "$RST" "${unew:-失败}" "${post_estab:-0}" \
+              "$( [ "$ka_fail_streak" -eq 1 ] && echo 15 || { [ "$ka_fail_streak" -le 3 ] && echo 25 || echo 60; } )"
+          fi
+          last_ka_heal=$(date +%s)
+          last_ka_log=$last_ka_heal
         fi
       fi
     fi
@@ -1807,11 +1893,31 @@ uc_self() {
   esac
 }
 
+cmd_keepalive() {
+  mkdir -p "$UC_CFG_DIR" 2>/dev/null
+  case "${1:-status}" in
+    on)
+      rm -f "$UC_NOKEEPALIVE"
+      printf "%s✓%s 激进保活已开启（检测到断链/0流后 5~10 秒内自动拉回）\n" "$GRN" "$RST" ;;
+    off)
+      : > "$UC_NOKEEPALIVE"
+      printf "%s✓%s 激进保活已暂停（排列/模式守护仍继续运行）\n" "$YEL" "$RST" ;;
+    *)
+      local estab; estab=$(uc_estab_count)
+      if [ -f "$UC_NOKEEPALIVE" ]; then
+        printf "激进保活：%s已暂停%s（当前活跃流：%s/4）\n" "$YEL" "$RST" "${estab:-0}"
+      else
+        printf "激进保活：%s开启%s（当前活跃流：%s/4）\n" "$GRN" "$RST" "${estab:-0}"
+      fi
+      printf "用法：uc keepalive on|off\n" ;;
+  esac
+}
+
 cmd_agent() {
   case "${1:-status}" in
     on|install)
-      local watch_sec="${2:-10}"
-      case "$watch_sec" in ''|*[!0-9]*) watch_sec=10 ;; esac
+      local watch_sec="${2:-5}"
+      case "$watch_sec" in ''|*[!0-9]*) watch_sec=5 ;; esac
       [ "$watch_sec" -lt 5 ] && watch_sec=5
       mkdir -p "$(dirname "$UC_PLIST")" "$(dirname "$UC_WATCH_LOG")"
       local self; self=$(uc_self)
@@ -1882,8 +1988,9 @@ usage() {
     uc                      体检报告（含 5GHz/AWDL 信道、蓝牙丢包、近 30m 断链）
     uc rf [分]              射频与链路压测快照（调路由器/USB 前后对比）
     uc fix [--deep]         重置通用控制（--deep 同时刷新 rapportd 设备表）
-    uc watch [秒]           守候模式（休眠唤醒 + -6727 分级自愈 + 排列/模式/游戏守护）
-    uc agent on [秒]|off    开机自动守候的 launchd 服务
+    uc watch [秒]           守候模式（默认 5s 激进秒级自愈 + 排列/模式/游戏守护）
+    uc keepalive on|off     开关激进保活（默认开启）
+    uc agent on [秒]|off    开机自动守候的 launchd 服务（默认 5 秒）
     uc mouse                鼠标在 iPad 上的手感排查（滚轮反向 / 不顺）
     uc ipad                 iPad 的逻辑位置现在在哪（只读）
     uc arrange save         把当前显示器排列存成快照
@@ -1924,6 +2031,7 @@ case "${1:-check}" in
   rf)        cmd_rf "$2" ;;
   fix|reset) cmd_fix "$2" ;;
   watch)     cmd_watch "$2" ;;
+  keepalive) cmd_keepalive "$2" ;;
   mouse)     cmd_mouse ;;
   ipad)      ipad_position ;;
   agent)     shift; cmd_agent "$@" ;;
