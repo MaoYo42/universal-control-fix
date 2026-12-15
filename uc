@@ -3,15 +3,17 @@
 # uc — macOS 通用控制（Universal Control）体检与自愈
 #
 #   uc               体检报告
-#   uc fix           重置通用控制
-#   uc watch         后台守候，掉线自动恢复
+#   uc rf            射频与链路压测快照（调路由器/USB前后对比）
+#   uc fix [--deep]  重置通用控制（--deep 连同 rapportd 一起重置）
+#   uc watch         后台守候，掉线/断链/排列/模式自动恢复
 #   uc arrange       显示器排列快照（save / apply / auto / uc）
+#   uc mode          主屏模式守护（show / save / apply / auto）
 #   uc log           查看最近日志
 #
 # 设计原则：只用系统真实机制，不模拟点击任何 UI。
 #
 
-VERSION="1.4.0"
+VERSION="1.6.0"
 UC_BIN="/System/Library/CoreServices/UniversalControl.app/Contents/MacOS/UniversalControl"
 UC_APP="/System/Library/CoreServices/UniversalControl.app"
 
@@ -19,6 +21,13 @@ UC_APP="/System/Library/CoreServices/UniversalControl.app"
 UC_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/uc"
 UC_ARRANGE="$UC_CFG_DIR/arrange.tsv"
 UC_NOAUTO="$UC_CFG_DIR/arrange.noauto"
+UC_NOKEEPALIVE="$UC_CFG_DIR/keepalive.noauto"
+
+# 显示模式快照（uuid \t 宽 \t 高 \t 刷新率 \t 像素宽）
+UC_MODE="$UC_CFG_DIR/mode.tsv"
+UC_MODE_OFF="$UC_CFG_DIR/mode.noauto"
+# 游戏模式自动切档（进程名 \t uuid \t 宽 \t 高 \t 刷新率 \t 缩放倍率）
+UC_GAME_MODE="$UC_CFG_DIR/game-mode.tsv"
 
 # launchd 启动时环境变量极简，显式补齐，保证 system_profiler 等能找到
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:$PATH"
@@ -60,11 +69,11 @@ uc_uptime() {
   else echo "${ss} 秒"; fi
 }
 
-# 输出：band|channel|width|rssi|rate
+# 输出：band|channel|width|rssi|rate|noise|country
 wifi_info() {
   system_profiler SPAirPortDataType 2>/dev/null | awk '
     /Current Network Information:/ {
-      inblk = 1; band = ""; chan = ""; width = ""; rssi = ""; rate = ""
+      inblk = 1; band = ""; chan = ""; width = ""; rssi = ""; noise = ""; rate = ""; country = ""
       next
     }
     inblk && /^ *Channel:/ {
@@ -76,16 +85,119 @@ wifi_info() {
       width = ""
       if (match(v, /[0-9]+MHz/)) width = substr(v, RSTART, RLENGTH)
     }
+    inblk && /^ *Country Code:/ {
+      v = $0; sub(/^ *Country Code: */, "", v); sub(/[[:space:]]*$/, "", v)
+      country = v
+    }
     inblk && /Signal \/ Noise:/ {
       v = $0; sub(/.*Signal \/ Noise: */, "", v)
       rssi = v; sub(/ .*/, "", rssi)
+      if (match(v, /\/ *-[0-9]+/)) {
+        noise = substr(v, RSTART, RLENGTH)
+        sub(/^\/ */, "", noise)
+      }
     }
     inblk && /Transmit Rate:/ {
       v = $0; sub(/.*Transmit Rate: */, "", v)
       rate = v; sub(/ .*/, "", rate)
-      if (band != "") print band "|" chan "|" width "|" rssi "|" rate
+      if (band != "") print band "|" chan "|" width "|" rssi "|" rate "|" noise "|" country
       exit
     }
+  '
+}
+
+# 按国家码返回 AWDL 主社交信道（5GHz）
+awdl_social_channel() {
+  case "$1" in
+    CN|US|CA|TW|HK|AU|NZ|SG|KR) echo "149" ;;
+    *) echo "44" ;;
+  esac
+}
+
+# 最近 60 秒 Wi-Fi 空口质量：cca_avg|interf_avg|samples
+wifi_lqm_recent() {
+  /usr/bin/log show --last 60s --predicate 'process == "airportd" AND eventMessage CONTAINS "cca="' --style compact 2>/dev/null | awk '
+    /cca=/ {
+      c = ""; it = ""
+      if (match($0, /cca=[0-9.]+/)) { c = substr($0, RSTART+4, RLENGTH-4) }
+      if (match($0, /interferenceTotal=[0-9.]+/)) { it = substr($0, RSTART+18, RLENGTH-18) }
+      if (c != "") { cs += c + 0; is += (it == "" ? 0 : it + 0); n++ }
+    }
+    END {
+      if (n > 0) printf "%.0f|%.0f|%d\n", cs/n, is/n, n
+    }
+  '
+}
+
+# 最近 30 秒蓝牙 A2DP 重传/丢包率：retx_avg|nosync_avg|rssi_avg|samples
+bt_a2dp_retx() {
+  /usr/bin/log show --last 30s --predicate 'process == "bluetoothd" AND eventMessage CONTAINS "A2DP LinkQualityReport"' --style compact 2>/dev/null | awk '
+    /ReTx =/ {
+      r = ""; ns = ""; rs = ""
+      if (match($0, /ReTx = *[0-9.]+/)) { r = substr($0, RSTART, RLENGTH); sub(/.*= */, "", r) }
+      if (match($0, /NoSync = *[0-9]+/)) { ns = substr($0, RSTART, RLENGTH); sub(/.*= */, "", ns) }
+      if (match($0, /RSSI = *-[0-9]+/)) { rs = substr($0, RSTART, RLENGTH); sub(/.*= */, "", rs) }
+      if (r != "") { sr += r + 0; sn += (ns == "" ? 0 : ns + 0); srs += (rs == "" ? 0 : rs + 0); n++ }
+    }
+    END {
+      if (n > 0) printf "%.1f|%.0f|%.0f|%d\n", sr/n, sn/n, srs/n, n
+    }
+  '
+}
+
+# USB 3.x 高速外设与 2.4GHz 接收器统计：usb3_cnt|dongle_cnt|ipad_usb|dongle_names
+usb_rf_crowd() {
+  ioreg -p IOUSB -w0 -l 2>/dev/null | awk '
+    function flush() {
+      if (prod == "") return
+      if (prod ~ /iPad/) ipad = 1
+      if (bcd + 0 >= 768 && prod !~ /^Apple/ && prod !~ /Root Hub/) usb3++
+      if (prod ~ /Receiver|Wireless|Dongle|2\.4G|Gaming Keyboard|Direwolf|Logitech|Razer/ && prod !~ /Apple/) {
+        dongles++
+        if (dnames != "") dnames = dnames "、"
+        dnames = dnames prod
+      }
+      prod = ""; bcd = 0
+    }
+    /"USB Product Name" = / {
+      flush()
+      v = $0; sub(/.*"USB Product Name" = "/, "", v); sub(/".*$/, "", v)
+      prod = v
+    }
+    /"bcdUSB" = / {
+      v = $0; sub(/.*"bcdUSB" = /, "", v); sub(/[^0-9].*$/, "", v)
+      bcd = v + 0
+    }
+    END {
+      flush()
+      printf "%d|%d|%d|%s\n", usb3+0, dongles+0, ipad+0, dnames
+    }
+  '
+}
+
+# 检查 Apple USB Ethernet DirectLink (anriX，iPad 有线通道)
+anri_state() {
+  local iface st
+  for iface in anri0 anri1 anri2 anri3; do
+    st=$(ifconfig "$iface" 2>/dev/null | awk '/status:/{print $2; exit}')
+    if [ "$st" = "active" ]; then
+      echo "up|$iface"
+      return 0
+    fi
+  done
+  echo "none|"
+}
+
+# 最近 N 分钟通用控制链路事件：ble_lost|act_fail|idle_to|conn_ready|sync_fail
+uc_link_health() {
+  local mins="${1:-30}"
+  /usr/bin/log show --last "${mins}m" --predicate 'process == "UniversalControl"' --style compact 2>/dev/null | awk '
+    /Device Lost SF/ { lost++ }
+    /Activation Failed/ { act_fail++ }
+    /Deactivating due to idle timeout/ { idle_to++ }
+    /Connection Ready/ { ready++ }
+    /Synchronization Failure/ { sync_fail++ }
+    END { printf "%d|%d|%d|%d|%d\n", lost+0, act_fail+0, idle_to+0, ready+0, sync_fail+0 }
   '
 }
 
@@ -156,7 +268,7 @@ dup_subnets() {
       if ($2 !~ /^link#/) next                # 只要网段路由，跳过 ARP 主机路由
       net = $1
       if (net !~ /^[0-9]+\.[0-9]+/) next      # 只看 IPv4
-      if (net ~ /\//) next                    # 跳过 /32
+      if (net ~ /\/32$/) next                 # 只跳过 /32 主机路由，保留 /15 /24 等网段路由
       if (net ~ /^(22[4-9]|23[0-9])\./) next   # 跳过组播（224.0.0.251 是 mDNS，所有网卡都有）
       if (net ~ /^169\.254/) next              # 跳过链路本地（所有网卡都有）
       key = net SUBSEP iface
@@ -211,38 +323,55 @@ cmd_check() {
   if [ -t 1 ]; then is_tty=1; printf "%s正在采集系统信息…%s" "$DIM" "$RST" >&2; fi
 
   local w; w=$(wifi_info)
-  local band chan width rssi rate
+  local band chan width rssi rate noise country
   band=$(echo "$w" | cut -d'|' -f1)
   chan=$(echo "$w" | cut -d'|' -f2)
   width=$(echo "$w" | cut -d'|' -f3)
   rssi=$(echo "$w" | cut -d'|' -f4)
   rate=$(echo "$w" | cut -d'|' -f5)
+  noise=$(echo "$w" | cut -d'|' -f6)
+  country=$(echo "$w" | cut -d'|' -f7)
 
-  local bts aw pid up ipads vpns btrows dups
-  bts=$(bt_state); aw=$(awdl_state); pid=$(uc_pid)
-  up=$(uc_uptime); ipads=$(ipad_names); vpns=$(vpn_active); btrows=$(bt_connected)
+  local bts aw anri anri_st anri_if pid up ipads vpns btrows dups
+  local lqm cca interf lqm_n a2dp retx nosync a2dp_n usb_rf usb3_cnt dongle_cnt ipad_usb dongle_names
+  local lhealth ble_lost act_fail idle_to conn_ready sync_fail
+  bts=$(bt_state); aw=$(awdl_state); anri=$(anri_state)
+  anri_st=$(echo "$anri" | cut -d'|' -f1); anri_if=$(echo "$anri" | cut -d'|' -f2)
+  pid=$(uc_pid); up=$(uc_uptime); ipads=$(ipad_names); vpns=$(vpn_active); btrows=$(bt_connected)
   dups=$(dup_subnets)
+  lqm=$(wifi_lqm_recent)
+  cca=$(echo "$lqm" | cut -d'|' -f1); interf=$(echo "$lqm" | cut -d'|' -f2); lqm_n=$(echo "$lqm" | cut -d'|' -f3)
+  a2dp=$(bt_a2dp_retx)
+  retx=$(echo "$a2dp" | cut -d'|' -f1); nosync=$(echo "$a2dp" | cut -d'|' -f2); a2dp_n=$(echo "$a2dp" | cut -d'|' -f4)
+  usb_rf=$(usb_rf_crowd)
+  usb3_cnt=$(echo "$usb_rf" | cut -d'|' -f1); dongle_cnt=$(echo "$usb_rf" | cut -d'|' -f2)
+  ipad_usb=$(echo "$usb_rf" | cut -d'|' -f3); dongle_names=$(echo "$usb_rf" | cut -d'|' -f4)
+  lhealth=$(uc_link_health 30)
+  ble_lost=$(echo "$lhealth" | cut -d'|' -f1); act_fail=$(echo "$lhealth" | cut -d'|' -f2)
+  idle_to=$(echo "$lhealth" | cut -d'|' -f3); conn_ready=$(echo "$lhealth" | cut -d'|' -f4)
+  sync_fail=$(echo "$lhealth" | cut -d'|' -f5)
 
   [ "$is_tty" = 1 ] && printf "\r\033[K" >&2
 
-  local LA LB LC LD LE
+  local LA LB LC LF LD LE
   LA=$(pad "Wi-Fi" 13); LB=$(pad "蓝牙" 13); LC=$(pad "点对点链路" 13)
-  LD=$(pad "通用控制" 13); LE=$(pad "已配对 iPad" 13)
+  LF=$(pad "有线直连" 13); LD=$(pad "通用控制" 13); LE=$(pad "已配对 iPad" 13)
 
   local risks=0
 
   echo
-  printf "%s通用控制体检%s  %s%s / macOS %s%s\n" "$BOLD" "$RST" "$DIM" "$model" "$osv" "$RST"
+  printf "%s通用控制体检%s  %s%s / macOS %s · uc %s%s\n" "$BOLD" "$RST" "$DIM" "$model" "$osv" "$VERSION" "$RST"
   printf "%s────────────────────────────────────────────────%s\n" "$DIM" "$RST"
   echo
   printf "%s基础条件%s\n" "$BOLD" "$RST"
 
   # Wi-Fi
   if [ -n "$band" ]; then
-    local q=""
+    local q="" nsuf=""
     if [ -n "$rssi" ] && [ "$rssi" -lt -70 ] 2>/dev/null; then q="  ← 信号偏弱"; fi
-    printf "  %s✓%s %s%s · 信道 %s%s · %sdBm · %sMbps%s\n" \
-      "$GRN" "$RST" "$LA" "$band" "$chan" "${width:+ ($width)}" "$rssi" "$rate" "$DIM$q$RST"
+    if [ -n "$noise" ]; then nsuf=$(printf ' / 噪声 %sdBm' "$noise"); fi
+    printf "  %s✓%s %s%s · 信道 %s%s · %sdBm%s · %sMbps%s\n" \
+      "$GRN" "$RST" "$LA" "$band" "$chan" "${width:+ ($width)}" "$rssi" "$nsuf" "$rate" "$DIM$q$RST"
     if [ "$band" = "2.4GHz" ]; then
       printf "      %s!%s 2.4GHz 与蓝牙共用频段，通用控制容易卡顿\n" "$YEL" "$RST"
       risks=$((risks+1))
@@ -269,6 +398,13 @@ cmd_check() {
           risks=$((risks+1)) ;;
   esac
 
+  # iPad USB 有线通道
+  if [ "$anri_st" = "up" ]; then
+    printf "  %s✓%s %s%s 已激活（数据面走 USB，但控制面仍依赖 BLE + AWDL）\n" "$GRN" "$RST" "$LF" "$anri_if"
+  elif [ "${ipad_usb:-0}" = "1" ]; then
+    printf "  %s·%s %s已接 USB 线，但 anri 接口未激活\n" "$DIM" "$RST" "$LF"
+  fi
+
   # 通用控制进程
   if [ -n "$pid" ]; then
     local upsuf=""
@@ -288,14 +424,45 @@ cmd_check() {
   echo
   printf "%s风险项%s\n" "$BOLD" "$RST"
 
-  # 蓝牙拥塞
+  # 1) 5GHz 信道与 AWDL 社交信道冲突 & 空口干扰
+  if [ "$band" = "5GHz" ] && [ -n "$chan" ]; then
+    local awdl_ch; awdl_ch=$(awdl_social_channel "${country:-CN}")
+    if [ "$chan" != "$awdl_ch" ]; then
+      printf "  %s⚠%s Wi-Fi 信道 %s 与 AWDL 社交信道 %s（%s）不一致，单射频需频繁跳频\n" \
+        "$YEL" "$RST" "$chan" "$awdl_ch" "${country:-CN}"
+      printf "      %s→ 把路由器 5GHz 固定到信道 %s（80MHz），可消除跳频延迟%s\n" "$DIM" "$awdl_ch" "$RST"
+      risks=$((risks+1))
+    fi
+  fi
+  if [ -n "$cca" ] && [ "${cca:-0}" -ge 50 ] 2>/dev/null; then
+    printf "  %s⚠%s 5GHz 信道 %s 空口干扰严重：CCA %s%%（外来干扰 %s%%，底噪 %sdBm）\n" \
+      "$YEL" "$RST" "${chan:-?}" "$cca" "${interf:-?}" "${noise:-?}"
+    printf "      %s→ 切换到更干净的 5GHz 信道（优先 149），否则 AWDL 握手极易超时%s\n" "$DIM" "$RST"
+    risks=$((risks+1))
+  elif [ -n "$noise" ] && [ "$noise" -gt -82 ] 2>/dev/null; then
+    printf "  %s⚠%s Wi-Fi 底噪偏高（%sdBm，正常应低于 -85dBm）\n" "$YEL" "$RST" "$noise"
+    risks=$((risks+1))
+  fi
+
+  # 2) 蓝牙实测重传率 + 蓝牙拥塞
+  if [ -n "$retx" ] && awk "BEGIN{exit !($retx >= 15.0)}" 2>/dev/null; then
+    printf "  %s⚠%s 蓝牙 2.4GHz 严重丢包：A2DP 重传率 %s%%（NoSync %s/秒）\n" \
+      "$YEL" "$RST" "$retx" "${nosync:-?}"
+    printf "      %s→ 这会直接导致 iPad 的 BLE 广播丢失（BLE device lost）并拖垮通用控制%s\n" "$DIM" "$RST"
+    risks=$((risks+1))
+  fi
+
   local btcount audio weak
   btcount=$(printf '%s\n' "$btrows" | grep -c '|')
   audio=$(printf '%s\n' "$btrows" | awk -F'|' '$2=="Headset"||$2=="Headphones"||$2=="Speaker"{print $1}')
   weak=$(printf '%s\n' "$btrows" | awk -F'|' '$3!="" && $3+0 < -70 {print $1}')
 
   if [ "${btcount:-0}" -ge 3 ] 2>/dev/null || [ -n "$audio" ] || [ -n "$weak" ]; then
-    printf "  %s⚠%s 蓝牙同时连接 %s 个设备，会挤占通用控制的握手链路\n" "$YEL" "$RST" "$btcount"
+    if [ "${btcount:-0}" -ge 3 ] 2>/dev/null; then
+      printf "  %s⚠%s 蓝牙同时连接 %s 个设备，会挤占通用控制的握手链路\n" "$YEL" "$RST" "$btcount"
+    else
+      printf "  %s⚠%s 蓝牙存在高占用音频或弱信号设备（当前连接 %s 个）\n" "$YEL" "$RST" "$btcount"
+    fi
     printf '%s\n' "$btrows" | awk -F'|' 'NF>=2 && $1!=""' | while IFS='|' read -r n t r; do
       [ -z "$n" ] && continue
       local note=""
@@ -306,10 +473,31 @@ cmd_check() {
       printf "      %s %s%s%s%s\n" "$(pad "$(type_cn "$t")" 6)" "$(pad "$n" 28)" \
         "$DIM" "${r:+${r}dBm}" "$RST$note"
     done
-    printf "      %s→ 不用时断开耳机和手柄，能立刻改善%s\n" "$DIM" "$RST"
+    printf "      %s→ 不用时断开蓝牙音频设备，能显著降低 BLE 丢包%s\n" "$DIM" "$RST"
     risks=$((risks+1))
   else
     printf "  %s✓%s 蓝牙负载正常（连接 %s 个设备）\n" "$GRN" "$RST" "${btcount:-0}"
+  fi
+
+  # 3) USB 3.x + 2.4GHz 接收器射频挤压
+  if [ "${usb3_cnt:-0}" -ge 2 ] 2>/dev/null && [ "${dongle_cnt:-0}" -ge 1 ] 2>/dev/null; then
+    printf "  %s⚠%s USB 3.x 高速外设（%s 个）与 2.4GHz 无线接收器（%s 个）共存\n" \
+      "$YEL" "$RST" "$usb3_cnt" "$dongle_cnt"
+    [ -n "$dongle_names" ] && printf "      %s接收器：%s%s\n" "$DIM" "$dongle_names" "$RST"
+    printf "      %s→ USB 3.x 谐波落在 2.4GHz，建议把硬盘盒拉离 Mac 本体，接收器用 USB2 延长线引出%s\n" "$DIM" "$RST"
+    risks=$((risks+1))
+  fi
+
+  # 4) 近 30 分钟通用控制真实断链事件（绝不假报健康）
+  if [ "${act_fail:-0}" -gt 0 ] 2>/dev/null || [ "${ble_lost:-0}" -ge 3 ] 2>/dev/null; then
+    printf "  %s⚠%s 近 30 分钟链路不稳定：BLE 丢失 %s 次 · 握手失败(-6727) %s 次 · 空闲断链 %s 次\n" \
+      "$YEL" "$RST" "$ble_lost" "$act_fail" "$idle_to"
+    if [ "${act_fail:-0}" -gt 0 ] 2>/dev/null; then
+      printf "      %s→ 命中 -6727 说明 rapportd 设备表失步，建议执行 %suc fix --deep%s%s\n" "$DIM" "$CYA" "$RST" "$DIM"
+    fi
+    risks=$((risks+1))
+  else
+    printf "  %s✓%s 近 30 分钟无严重断链（BLE 丢失 %s 次 · 就绪 %s 次）\n" "$GRN" "$RST" "${ble_lost:-0}" "${conn_ready:-0}"
   fi
 
   # 同网段多网卡
@@ -368,6 +556,87 @@ cmd_check() {
     printf "结论：%s 个风险项。处理后可执行 %suc fix%s 重置通用控制。\n" "$risks" "$CYA" "$RST"
   fi
   echo
+}
+
+# ─────────────────────────── 射频与链路快照 ───────────────────────────
+
+cmd_rf() {
+  local mins="${1:-30}"
+  case "$mins" in ''|*[!0-9]*) mins=30 ;; esac
+  [ "$mins" -lt 1 ] && mins=1
+
+  local is_tty=0
+  if [ -t 1 ]; then is_tty=1; printf "%s正在采集射频与链路指标…%s" "$DIM" "$RST" >&2; fi
+
+  local w; w=$(wifi_info)
+  local band chan width rssi rate noise country
+  band=$(echo "$w" | cut -d'|' -f1); chan=$(echo "$w" | cut -d'|' -f2)
+  width=$(echo "$w" | cut -d'|' -f3); rssi=$(echo "$w" | cut -d'|' -f4)
+  rate=$(echo "$w" | cut -d'|' -f5); noise=$(echo "$w" | cut -d'|' -f6)
+  country=$(echo "$w" | cut -d'|' -f7)
+  local awdl_ch; awdl_ch=$(awdl_social_channel "${country:-CN}")
+
+  local lqm cca interf lqm_n
+  lqm=$(wifi_lqm_recent)
+  cca=$(echo "$lqm" | cut -d'|' -f1); interf=$(echo "$lqm" | cut -d'|' -f2); lqm_n=$(echo "$lqm" | cut -d'|' -f3)
+
+  local a2dp retx nosync a2dp_rssi a2dp_n
+  a2dp=$(bt_a2dp_retx)
+  retx=$(echo "$a2dp" | cut -d'|' -f1); nosync=$(echo "$a2dp" | cut -d'|' -f2)
+  a2dp_rssi=$(echo "$a2dp" | cut -d'|' -f3); a2dp_n=$(echo "$a2dp" | cut -d'|' -f4)
+
+  local usb_rf usb3_cnt dongle_cnt ipad_usb dongle_names
+  usb_rf=$(usb_rf_crowd)
+  usb3_cnt=$(echo "$usb_rf" | cut -d'|' -f1); dongle_cnt=$(echo "$usb_rf" | cut -d'|' -f2)
+  ipad_usb=$(echo "$usb_rf" | cut -d'|' -f3); dongle_names=$(echo "$usb_rf" | cut -d'|' -f4)
+
+  local aw anri anri_st anri_if
+  aw=$(awdl_state); anri=$(anri_state)
+  anri_st=$(echo "$anri" | cut -d'|' -f1); anri_if=$(echo "$anri" | cut -d'|' -f2)
+
+  local lh ble_lost act_fail idle_to conn_ready sync_fail
+  lh=$(uc_link_health "$mins")
+  ble_lost=$(echo "$lh" | cut -d'|' -f1); act_fail=$(echo "$lh" | cut -d'|' -f2)
+  idle_to=$(echo "$lh" | cut -d'|' -f3); conn_ready=$(echo "$lh" | cut -d'|' -f4)
+  sync_fail=$(echo "$lh" | cut -d'|' -f5)
+
+  [ "$is_tty" = 1 ] && printf "\r\033[K" >&2
+
+  echo
+  printf "%s射频与链路压测快照%s  %s(%s · 近 %s 分钟)%s\n" "$BOLD" "$RST" "$DIM" "$(date '+%H:%M:%S')" "$mins" "$RST"
+  printf "%s────────────────────────────────────────────────%s\n" "$DIM" "$RST"
+  printf "  5GHz Wi-Fi   %s · 信道 %s%s（%s）· 信号 %sdBm / 底噪 %sdBm\n" \
+    "${band:-无}" "${chan:-?}" "${width:+ ($width)}" "${country:-CN}" "${rssi:-?}" "${noise:-?}"
+  if [ "$band" = "5GHz" ] && [ "$chan" = "$awdl_ch" ]; then
+    printf "  AWDL 对齐    %s✓ 已与社交信道 %s 对齐（零跳频）%s\n" "$GRN" "$awdl_ch" "$RST"
+  else
+    printf "  AWDL 对齐    %s⚠ 当前信道 %s ≠ 目标 %s（建议路由器切到信道 %s）%s\n" \
+      "$YEL" "${chan:-?}" "$awdl_ch" "$awdl_ch" "$RST"
+  fi
+  if [ -n "$cca" ]; then
+    printf "  空口占用     CCA %s%% · 外来干扰 %s%%（采样 %s 条）\n" "$cca" "${interf:-?}" "${lqm_n:-0}"
+  else
+    printf "  空口占用     %s无近期 LQM 采样%s\n" "$DIM" "$RST"
+  fi
+  if [ -n "$retx" ]; then
+    printf "  蓝牙 A2DP    重传率 %s%% · NoSync %s/s · RSSI %sdBm（采样 %s 条）\n" \
+      "$retx" "${nosync:-?}" "${a2dp_rssi:-?}" "${a2dp_n:-0}"
+  else
+    printf "  蓝牙 A2DP    %s当前无活跃蓝牙音频流（最理想状态）%s\n" "$GRN" "$RST"
+  fi
+  if [ -n "$dongle_names" ]; then
+    printf "  USB / 2.4G   USB3 外设 %s 个 · 无线接收器 %s 个（%s）\n" \
+      "${usb3_cnt:-0}" "${dongle_cnt:-0}" "$dongle_names"
+  else
+    printf "  USB / 2.4G   USB3 外设 %s 个 · 无线接收器 %s 个\n" \
+      "${usb3_cnt:-0}" "${dongle_cnt:-0}"
+  fi
+  printf "  传输接口     awdl0=%s · iPad USB=%s%s\n" \
+    "$aw" "${anri_st}" "${anri_if:+ ($anri_if)}"
+  printf "  UC 链路(%sm) BLE丢失=%s · -6727失败=%s · 空闲拆链=%s · 同步失败=%s · 就绪=%s\n" \
+    "$mins" "$ble_lost" "$act_fail" "$idle_to" "$sync_fail" "$conn_ready"
+  printf "%s────────────────────────────────────────────────%s\n" "$DIM" "$RST"
+  printf "  %s提示：调完路由器信道或 USB 位置后过 5 分钟再跑一次 uc rf 对比。%s\n\n" "$DIM" "$RST"
 }
 
 # ─────────────────────── 显示器排列 ───────────────────────
@@ -602,7 +871,11 @@ arrange_restore() {
   local uuid sx sy rest
   while IFS=$'\t' read -r uuid sx sy rest; do
     [ -z "$uuid" ] && continue
-    if "$u" set "$uuid" "$sx" "$sy" --permanent >/dev/null 2>&1; then
+    # 不加 --permanent：CGCompleteDisplayConfiguration 是整份显示配置事务提交，
+    # 提交那一刻各屏的模式会被一起捕获。带 permanent 就把它永久写进
+    # windowserver plist —— 唤醒瞬间抓到降级模式就会被钉死成「新常态」。
+    # 会话级同样能立刻生效，但重启/重连后系统还有机会回到原模式。
+    if "$u" set "$uuid" "$sx" "$sy" >/dev/null 2>&1; then
       printf "  %s  (%s) → (%s, %s)  %s✓%s\n" "$uuid" "$rest" "$sx" "$sy" "$GRN" "$RST"
       ARRANGE_RESTORED=$((ARRANGE_RESTORED + 1))
     else
@@ -611,6 +884,222 @@ arrange_restore() {
   done <<EOF
 $plan
 EOF
+}
+
+# ─────────────────────────── 主屏模式守护 ───────────────────────────
+#
+# 为什么需要这一节：
+#
+# arrange_restore 调的是 CGCompleteDisplayConfiguration —— 那不是「把 A 屏
+# 挪到某个坐标」，而是一次**整份显示配置事务提交**，提交那一刻每台显示器
+# 正在用的模式会被一起捕获并写盘。
+#
+# 而守候逻辑最常提交的时机恰恰是最坏的：
+#   · 唤醒后 0.3 秒（4K@160Hz 的 DSC 链路还在重训练）
+#   · 显示器刚重新上线（日志里的「显示配置变动」）
+# 这时候抓到的往往是降级模式，配合 --permanent 就钉进了
+# ~/Library/Preferences/ByHost/com.apple.windowserver.displays.*.plist。
+# Mi Monitor 的历史记录里 160 → 144 → 120 → 60 的阶梯就是这么来的。
+#
+# 所以：动排列之前先确认模式没掉，掉了先拉回来。顺序反了就是在把坏的
+# 现场拍照存档。
+
+mode_bin() {
+  if [ -n "${UC_MODE_BIN:-}" ] && [ -x "$UC_MODE_BIN" ]; then printf '%s' "$UC_MODE_BIN"; return 0; fi
+  local d=""
+  if [ -n "$0" ]; then d=$(cd "$(dirname "$0")" 2>/dev/null && pwd); fi
+  local c
+  for c in "$d/ucmode" "$d/tools/ucmode" "$HOME/bin/ucmode" \
+           "/usr/local/bin/ucmode" "/opt/homebrew/bin/ucmode"; do
+    if [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+  done
+  command -v ucmode 2>/dev/null
+}
+
+mode_cgs_bin() {
+  local d=""
+  if [ -n "$0" ]; then d=$(cd "$(dirname "$0")" 2>/dev/null && pwd); fi
+  local c
+  for c in "$d/ucmode-cgs" "$d/tools/ucmode-cgs" "$HOME/bin/ucmode-cgs" \
+           "/usr/local/bin/ucmode-cgs" "/opt/homebrew/bin/ucmode-cgs"; do
+    if [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+  done
+  command -v ucmode-cgs 2>/dev/null
+}
+
+mode_lines() {
+  [ -f "$UC_MODE" ] || return 1
+  awk -F'\t' 'NF>=5 && $1 !~ /^#/ {print}' "$UC_MODE"
+}
+
+# 是否与快照一致。输出 yes / no / unknown
+#
+# 只 fork 一次 ucmode：用 list --tsv 一次拿到全部显示器，再跟快照对。
+# 这个函数在守候循环里每轮都跑，省下的 fork 就是省下的唤醒延迟。
+mode_ok() {
+  local b; b=$(mode_bin) || { echo unknown; return; }
+  [ -f "$UC_MODE" ] || { echo unknown; return; }
+  local cur; cur=$("$b" list --tsv 2>/dev/null)
+  [ -z "$cur" ] && { echo unknown; return; }
+  awk -F'\t' '
+    NR == FNR {
+      if ($1 !~ /^#/ && NF >= 5) want[$1] = $2 "\t" $3 "\t" $4 "\t" $5
+      next
+    }
+    {
+      if (!($1 in want)) next
+      seen++
+      if ($2 "\t" $3 "\t" $4 "\t" $5 != want[$1]) bad = 1
+    }
+    END {
+      if (seen == 0) { print "unknown"; exit }
+      print (bad ? "no" : "yes")
+    }
+  ' "$UC_MODE" <(printf '%s\n' "$cur")
+}
+
+# 把掉档的模式拉回快照。拉回几台就记在 MODE_FIXED 里
+mode_assert() {
+  MODE_FIXED=0
+  local b; b=$(mode_bin) || return 2
+  local lines; lines=$(mode_lines) || return 2
+  [ -z "$lines" ] && return 2
+  local uuid w h hz pw rc cur
+  while IFS=$'\t' read -r uuid w h hz pw; do
+    [ -z "$uuid" ] && continue
+    "$b" check "$uuid" "$w" "$h" "$hz" "$pw" >/dev/null 2>&1
+    rc=$?
+    [ "$rc" = "0" ] && continue
+    [ "$rc" = "2" ] && continue
+    cur=$("$b" info "$uuid" 2>/dev/null)
+    if "$b" set "$uuid" "$w" "$h" "$hz" "$pw" >/dev/null 2>&1; then
+      printf "  %s  模式掉档（%s）→ %sx%s@%sHz  %s✓%s\n" \
+        "${uuid:0:8}" "${cur:-?}" "$w" "$h" "$hz" "$GRN" "$RST"
+      MODE_FIXED=$((MODE_FIXED + 1))
+    else
+      printf "  %s  模式掉档（%s），拉回 %sx%s@%sHz 失败  %s✗%s\n" \
+        "${uuid:0:8}" "${cur:-?}" "$w" "$h" "$hz" "$RED" "$RST"
+    fi
+  done <<EOF
+$lines
+EOF
+  return 0
+}
+
+# 检查是否有配置的游戏进程在运行；命中则输出对应规则行
+game_mode_active() {
+  [ -f "$UC_GAME_MODE" ] || return 1
+  local proc uuid w h hz scale
+  while IFS=$'\t' read -r proc uuid w h hz scale; do
+    case "$proc" in ''|'#'*) continue ;; esac
+    [ -z "$uuid" ] && continue
+    if pgrep -x "$proc" >/dev/null 2>&1; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$proc" "$uuid" "$w" "$h" "$hz" "${scale:-2}"
+      return 0
+    fi
+  done < "$UC_GAME_MODE"
+  return 1
+}
+
+# 切换到游戏模式分辨率（优先 ucmode-cgs 以支持系统隐藏的缩放 HiDPI 模式）
+game_mode_apply() {
+  local uuid="$1" w="$2" h="$3" hz="$4" scale="${5:-2}"
+  local pw=$((w * scale))
+  local b; b=$(mode_bin)
+  if [ -n "$b" ] && "$b" check "$uuid" "$w" "$h" "$hz" "$pw" >/dev/null 2>&1; then
+    return 0
+  fi
+  local cgs
+  cgs=$(mode_cgs_bin)
+  if [ -x "$cgs" ]; then
+    "$cgs" set "$uuid" "$w" "$h" "$hz" "$scale" >/dev/null 2>&1 && return 0
+  fi
+  if [ -n "$b" ]; then
+    "$b" set "$uuid" "$w" "$h" "$hz" "$pw" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+mode_save() {
+  local b; b=$(mode_bin)
+  if [ -z "$b" ]; then
+    printf "%s✗%s 找不到 ucmode（应该在 ~/bin/ucmode）\n" "$RED" "$RST"
+    return 1
+  fi
+  mkdir -p "$UC_CFG_DIR"
+  local tmp; tmp=$(mktemp "${TMPDIR:-/tmp}/uc-mode.XXXXXX") || return 1
+  "$b" list --tsv > "$tmp" 2>/dev/null
+  if [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    printf "%s✗%s 读不到显示器列表\n" "$RED" "$RST"
+    return 1
+  fi
+  mv "$tmp" "$UC_MODE"
+  printf "\n%s当前模式已记录%s\n\n" "$BOLD" "$RST"
+  awk -F'\t' '{printf "  %s  %sx%s @ %sHz（像素宽 %s）\n", substr($1,1,8), $2, $3, $4, $5}' "$UC_MODE"
+  printf "\n  %s以后掉档时守候会自动拉回；手动拉回用 %suc mode apply%s%s\n\n" \
+    "$DIM" "$CYA" "$RST" "$DIM"
+}
+
+mode_show() {
+  local b; b=$(mode_bin)
+  printf "\n%s显示模式%s\n\n" "$BOLD" "$RST"
+  if [ -z "$b" ]; then
+    printf "  %s✗%s 找不到 ucmode\n" "$RED" "$RST"; return 1
+  fi
+  if [ -f "$UC_MODE" ]; then
+    printf "  %s快照（%s）%s\n" "$DIM" "$UC_MODE" "$RST"
+    awk -F'\t' '{printf "    %s  %sx%s @ %sHz（像素宽 %s）\n", substr($1,1,8), $2, $3, $4, $5}' "$UC_MODE"
+  else
+    printf "  %s还没有模式快照，执行 %suc mode save%s%s\n" "$DIM" "$CYA" "$RST" "$DIM"
+  fi
+  printf "\n  %s当前%s\n" "$DIM" "$RST"
+  "$b" list 2>/dev/null | sed 's/^/    /'
+  case "$(mode_ok)" in
+    yes) printf "\n  %s✓%s 与快照一致\n" "$GRN" "$RST" ;;
+    no)  printf "\n  %s!%s 与快照不一致，执行 %suc mode apply%s%s 拉回\n" \
+           "$YEL" "$RST" "$CYA" "$RST" "$YEL" ;;
+    *)   printf "\n  %s·%s 无法判断（没有快照或 ucmode 不可用）\n" "$DIM" "$RST" ;;
+  esac
+  echo
+}
+
+
+mode_apply() {
+  local b; b=$(mode_bin)
+  if [ -z "$b" ]; then printf "%s✗%s 找不到 ucmode\n" "$RED" "$RST"; return 1; fi
+  if [ ! -f "$UC_MODE" ]; then
+    printf "%s✗%s 还没有模式快照，先执行 %suc mode save%s\n" "$RED" "$RST" "$CYA" "$RST"
+    return 1
+  fi
+  printf "\n%s检查显示模式…%s\n" "$CYA" "$RST"
+  mode_assert
+  if [ "${MODE_FIXED:-0}" -gt 0 ]; then
+    printf "%s✓%s 已拉回 %s 台显示器\n\n" "$GRN" "$RST" "$MODE_FIXED"
+  else
+    printf "%s✓%s 全部与快照一致\n\n" "$GRN" "$RST"
+  fi
+}
+
+mode_auto() {
+  case "$1" in
+    on)  rm -f "$UC_MODE_OFF"
+         printf "%s✓%s 已开启守候时的模式守护\n" "$GRN" "$RST" ;;
+    off) : > "$UC_MODE_OFF"
+         printf "%s✓%s 已关闭守候时的模式守护\n" "$GRN" "$RST" ;;
+    *)   if [ -f "$UC_MODE_OFF" ]; then printf "模式守护：已关闭\n"; else printf "模式守护：开启\n"; fi
+         printf "用法：uc mode auto on|off\n" ;;
+  esac
+}
+
+cmd_mode() {
+  case "${1:-show}" in
+    show|"") mode_show ;;
+    save)    mode_save ;;
+    apply)   mode_apply ;;
+    auto)    mode_auto "${2:-}" ;;
+    *)       printf "用法：uc mode [show|save|apply|auto on|off]\n" >&2; return 1 ;;
+  esac
 }
 
 arrange_show() {
@@ -662,6 +1151,7 @@ arrange_show() {
   printf "  %siPad 的逻辑位置不在显示器排列里，用 %suc ipad%s%s 看%s\n" "$DIM" "$CYA" "$RST" "$DIM" "$RST"
   echo
 }
+
 
 arrange_save() {
   local u; u=$(ucd_bin)
@@ -858,29 +1348,82 @@ cmd_arrange() {
 
 # ─────────────────────────── 修复 ───────────────────────────
 
-# 重置通用控制，成功时输出新 pid
+# 重置通用控制，成功时输出新 pid（严格校验新 PID != 旧 PID，避免假成功）
 reset_uc() {
   local pid new i
   pid=$(uc_pid)
   [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     sleep 0.3
     new=$(uc_pid)
-    [ -n "$new" ] && { echo "$new"; return 0; }
+    if [ -n "$new" ] && [ "$new" != "$pid" ]; then
+      echo "$new"
+      return 0
+    fi
   done
   # 系统没自动拉起就手动启动
   open "$UC_APP" 2>/dev/null
-  for i in 1 2 3 4 5; do
+  for i in 1 2 3 4 5 6; do
     sleep 0.3
     new=$(uc_pid)
-    [ -n "$new" ] && { echo "$new"; return 0; }
+    if [ -n "$new" ] && [ "$new" != "$pid" ]; then
+      echo "$new"
+      return 0
+    fi
+  done
+  return 1
+}
+
+rapport_pid() {
+  pgrep -x rapportd 2>/dev/null | head -1
+}
+
+# 深度重置：先重置 rapportd（刷新 BLE/Bonjour 设备表），再重置 UniversalControl
+reset_rapportd() {
+  local pid new i
+  pid=$(rapport_pid)
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.3
+    new=$(rapport_pid)
+    if [ -n "$new" ] && [ "$new" != "$pid" ]; then
+      echo "$new"
+      return 0
+    fi
+  done
+  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+  for i in 1 2 3 4 5 6; do
+    sleep 0.3
+    new=$(rapport_pid)
+    if [ -n "$new" ] && [ "$new" != "$pid" ]; then
+      echo "$new"
+      return 0
+    fi
   done
   return 1
 }
 
 cmd_fix() {
-  local old; old=$(uc_pid)
+  local deep=0
+  case "${1:-}" in
+    --deep|-d|deep) deep=1 ;;
+  esac
+
   echo
+  if [ "$deep" = "1" ]; then
+    local rold rnew
+    rold=$(rapport_pid)
+    printf "深度重置：刷新 rapportd (%s)…" "${rold:-未运行}"
+    rnew=$(reset_rapportd)
+    if [ -n "$rnew" ]; then
+      printf " %s✓%s 新 pid %s%s%s\n" "$GRN" "$RST" "$CYA" "$rnew" "$RST"
+      sleep 1.2
+    else
+      printf " %s⚠%s 未能确认新 pid，继续重置通用控制\n" "$YEL" "$RST"
+    fi
+  fi
+
+  local old; old=$(uc_pid)
   if [ -n "$old" ]; then
     printf "结束旧进程 %s…" "$old"
   else
@@ -905,6 +1448,15 @@ cmd_fix() {
     printf "  %s!%s 注意：VPN「%s」正在运行，可能会再次断开\n" "$YEL" "$RST" "$vpns"
   fi
 
+  if [ "$deep" = "0" ]; then
+    local lh act_fail
+    lh=$(uc_link_health 5)
+    act_fail=$(echo "$lh" | cut -d'|' -f2)
+    if [ "${act_fail:-0}" -gt 0 ] 2>/dev/null; then
+      printf "  %s!%s 近期存在 -6727 握手失败，若仍连不上请执行 %suc fix --deep%s\n" "$YEL" "$RST" "$CYA" "$RST"
+    fi
+  fi
+
   printf "\n下一步：把鼠标推到屏幕边缘，或从「显示器」菜单里选「链接键盘和鼠标」。\n\n"
 }
 
@@ -919,7 +1471,14 @@ cmd_watch() {
   local last; last=$(date +%s)
   local last_sig="" last_asleep=""
   local last_drift="" drift_since=0 last_cool=0
+  local last_game=""
   local ucd_bad=0   # ucdisplay 读不到数据时置 1，只在状态翻转时记一次日志
+  # 唤醒后先静默一段：显示链路要时间重训练，这段窗口里做什么都是错的
+  local wake_until=0 wake_pending=0 wake_restore=0
+  # 显示配置变动的 debounce
+  local sig_pending="" sig_since=0 sig_from=""
+  # 智能保活：每 60 秒抽检近 2 分钟日志，仅连续出现 -6727 断链才做分级恢复，避免盲杀重置 iPad 坐标
+  local last_ka_check=0 ka_streak=0 last_ka_heal=0
 
   # 让 launchd 停止服务时能立刻退出，而不是等 sleep 跑完
   trap 'exit 0' TERM INT
@@ -940,26 +1499,86 @@ cmd_watch() {
     local gap=$((now - last))
     local ts; ts=$(date '+%H:%M:%S')
 
-    # 休眠/唤醒检测：循环间隔远超预期，说明机器睡过
+    # 休眠/唤醒检测：循环间隔远超预期，说明机器睡过。
+    # 不立刻 reset —— 唤醒后头 30 秒显示链路还在重训练，这时候 kill 进程
+    # 或提交显示配置事务，抓到的一定是降级状态。
     if [ "$gap" -gt $((interval * 3 + 10)) ]; then
-      printf "[%s] 检测到休眠唤醒（间隔 %s 秒），重置通用控制…" "$ts" "$gap"
+      wake_until=$((now + 30))
+      wake_pending=1
+      printf "[%s] 检测到休眠唤醒（间隔 %s 秒），等 30 秒让显示链路稳定\n" "$ts" "$gap"
+    fi
+    if [ "$wake_pending" = "1" ] && [ "$now" -ge "$wake_until" ]; then
+      printf "[%s] 稳定窗口已过，重置通用控制…" "$ts"
       local new; new=$(reset_uc)
       if [ -n "$new" ]; then printf " %s✓%s pid %s\n" "$GRN" "$RST" "$new"
       else printf " %s✗%s 失败\n" "$RED" "$RST"; fi
+      wake_pending=0
+      wake_restore=1   # 唤醒后排列基本一定乱，补一次对齐
     fi
     last=$now
 
+    # 休眠状态只问一次，排列和模式两处共用
+    local asleep="no"
+    if [ -f "$UC_ARRANGE" ] || [ -f "$UC_MODE" ] || [ -f "$UC_GAME_MODE" ]; then
+      asleep=$(arrange_asleep)
+    fi
+
+    # 游戏模式自动切档：检测到游戏启动时切低分辨率，运行期间暂停模式/排列守护，退出后立即拉回
+    if [ -f "$UC_GAME_MODE" ] && [ ! -f "$UC_MODE_OFF" ] && [ "$wake_pending" != "1" ] && [ "$asleep" = "no" ]; then
+      local cur_game; cur_game=$(game_mode_active)
+      if [ -n "$cur_game" ]; then
+        if [ "$cur_game" != "$last_game" ]; then
+          local g_proc g_uuid g_w g_h g_hz g_scale g_tag
+          IFS=$'\t' read -r g_proc g_uuid g_w g_h g_hz g_scale <<EOF
+$cur_game
+EOF
+          g_tag="1x"; [ "${g_scale:-2}" != "1" ] && g_tag="HiDPI"
+          printf "[%s] %s🎮%s 检测到游戏「%s」，切换 %s → %sx%s@%sHz %s…\n" \
+            "$ts" "$CYA" "$RST" "$g_proc" "${g_uuid:0:8}" "$g_w" "$g_h" "$g_hz" "$g_tag"
+          if game_mode_apply "$g_uuid" "$g_w" "$g_h" "$g_hz" "$g_scale"; then
+            printf "[%s] %s✓%s 已切换至游戏分辨率（模式守护已暂停）\n" "$ts" "$GRN" "$RST"
+          else
+            printf "[%s] %s✗%s 游戏分辨率切换失败（模式守护仍暂停让路）\n" "$ts" "$RED" "$RST"
+          fi
+          last_game="$cur_game"
+          last_drift=""; drift_since=0
+        fi
+      elif [ -n "$last_game" ]; then
+        printf "[%s] %s🎮%s 游戏已退出，恢复常规显示模式…\n" "$ts" "$CYA" "$RST"
+        last_game=""
+        last_drift=""; drift_since=0
+        if [ -f "$UC_MODE" ]; then
+          mode_assert
+          if [ "${MODE_FIXED:-0}" -gt 0 ]; then
+            printf "[%s] %s✓%s 已恢复 %s 台显示器模式\n" "$ts" "$GRN" "$RST" "$MODE_FIXED"
+          fi
+        fi
+      fi
+    fi
+
     # 显示器排列：休眠时不碰；屏幕唤醒、显示组合变化、或偏移稳定超过 60 秒时贴回
-    if [ -f "$UC_ARRANGE" ] && [ ! -f "$UC_NOAUTO" ]; then
-      local asleep; asleep=$(arrange_asleep)
+    if [ -f "$UC_ARRANGE" ] && [ ! -f "$UC_NOAUTO" ] && [ -z "$last_game" ]; then
       local sig; sig=$(arrange_tsv 2>/dev/null | cut -f1 | paste -sd ',' -)
       local why=""
 
-      if [ "$last_asleep" = "yes" ] && [ "$asleep" = "no" ]; then
+      if [ "$wake_restore" = "1" ]; then
+        why="唤醒后对齐"
+        wake_restore=0
+      fi
+      if [ "$last_asleep" = "yes" ] && [ "$asleep" = "no" ] && [ -z "$why" ]; then
         why="屏幕唤醒"
       fi
+
+      # 显示配置变动要等它稳定 5 秒再动手：显示器刚上线那一刻链路和模式
+      # 都还没协商完，此刻提交事务等于把降级状态拍照存档。
       if [ -n "$last_sig" ] && [ -n "$sig" ] && [ "$sig" != "$last_sig" ]; then
-        why="显示配置变动（$last_sig → $sig）"
+        sig_pending="$sig"; sig_since=$now; sig_from="$last_sig"
+      elif [ -n "$sig_pending" ] && [ "$sig" != "$sig_pending" ]; then
+        sig_pending=""
+      fi
+      if [ -n "$sig_pending" ] && [ $((now - sig_since)) -ge 5 ]; then
+        why="显示配置变动（$sig_from → $sig_pending）"
+        sig_pending=""
       fi
 
       # 偏移稳定 60 秒才动手：手动拖动的过程中坐标一直在变，不会误触
@@ -991,13 +1610,21 @@ cmd_watch() {
         fi
       fi
 
-      if [ "$asleep" = "no" ] && [ -n "$why" ]; then
+      if [ "$asleep" = "no" ] && [ -n "$why" ] && [ "$wake_pending" != "1" ]; then
         # 「偏移」这一路加冷却，避免还原后又立刻被还原导致来回跳
         local go=1
         if [ "$why" = "排列偏离快照超过 60 秒" ] && [ $((now - last_cool)) -lt 600 ]; then
           go=0
         fi
         if [ "$go" = "1" ]; then
+          # 先看模式，再看排列。顺序反了就是把降级模式一起提交上去。
+          if [ -f "$UC_MODE" ] && [ ! -f "$UC_MODE_OFF" ]; then
+            mode_assert
+            if [ "${MODE_FIXED:-0}" -gt 0 ]; then
+              printf "[%s] %s✓%s 模式已拉回 %s 台，再对齐排列\n" "$ts" "$GRN" "$RST" "$MODE_FIXED"
+              sleep 1
+            fi
+          fi
           local cur_arr; cur_arr=$(arrange_plan)
           if [ -n "$cur_arr" ]; then
             printf "[%s] %s%s%s，显示器排列被打乱，正在贴回快照…\n" "$ts" "$CYA" "$why" "$RST"
@@ -1015,6 +1642,51 @@ cmd_watch() {
 
       if [ -n "$sig" ]; then last_sig="$sig"; fi
       last_asleep="$asleep"
+    fi
+
+    # 模式守护与排列解耦：排列没乱、但模式掉档了，也要拉回来。
+    # 每轮都查（mode_ok 只 fork 一次），掉档后一轮之内就能发现。
+    if [ -f "$UC_MODE" ] && [ ! -f "$UC_MODE_OFF" ] && [ "$wake_pending" != "1" ] && [ -z "$last_game" ]; then
+      if [ "$asleep" = "no" ] && [ "$(mode_ok)" = "no" ]; then
+        printf "[%s] %s⚠%s 显示模式掉档，正在拉回…\n" "$ts" "$YEL" "$RST"
+        mode_assert
+        if [ "${MODE_FIXED:-0}" -gt 0 ]; then
+          printf "[%s] %s✓%s 已拉回 %s 台显示器模式\n" "$ts" "$GRN" "$RST" "$MODE_FIXED"
+        fi
+      fi
+    fi
+
+    # 智能保活：定期抽检近 2 分钟 UC 链路故障，只在明确卡死（-6727 连续失败）时分级自愈
+    if [ ! -f "$UC_NOKEEPALIVE" ] && [ "$wake_pending" != "1" ] && [ "$asleep" = "no" ] && [ -z "$last_game" ]; then
+      if [ $((now - last_ka_check)) -ge 60 ]; then
+        last_ka_check=$now
+        local lh ka_lost ka_fail ka_ready
+        lh=$(uc_link_health 2)
+        ka_lost=$(echo "$lh" | cut -d'|' -f1)
+        ka_fail=$(echo "$lh" | cut -d'|' -f2)
+        ka_ready=$(echo "$lh" | cut -d'|' -f4)
+        if [ "${ka_fail:-0}" -ge 1 ] 2>/dev/null; then
+          ka_streak=$((ka_streak + 1))
+          printf "[%s] %s⚠%s 检测到通用控制握手失败(-6727) %s 次（BLE 丢失 %s，连续第 %s 轮）\n" \
+            "$ts" "$YEL" "$RST" "$ka_fail" "$ka_lost" "$ka_streak"
+          if { [ "${ka_fail:-0}" -ge 2 ] || [ "$ka_streak" -ge 2 ]; } && [ $((now - last_ka_heal)) -ge 300 ]; then
+            printf "[%s] %s↻%s 触发分级自愈（刷新 rapportd + 重置通用控制）…" "$ts" "$CYA" "$RST"
+            local rnew unew
+            rnew=$(reset_rapportd)
+            sleep 1.2
+            unew=$(reset_uc)
+            if [ -n "$unew" ]; then
+              printf " %s✓%s rapportd=%s uc=%s\n" "$GRN" "$RST" "${rnew:-?}" "$unew"
+            else
+              printf " %s✗%s 恢复失败\n" "$RED" "$RST"
+            fi
+            last_ka_heal=$now
+            ka_streak=0
+          fi
+        else
+          ka_streak=0
+        fi
+      fi
     fi
 
     # awdl0 状态变化
@@ -1052,6 +1724,7 @@ cmd_log() {
   /usr/bin/log show --last "${mins}m" --predicate 'process == "UniversalControl"' --style compact 2>/dev/null | tail -40
   echo
 }
+
 
 # ─────────────────── 鼠标手感（iPad 侧） ───────────────────
 #
@@ -1118,6 +1791,7 @@ cmd_mouse() {
   echo
 }
 
+
 # ─────────────────────── 守候服务 ───────────────────────
 
 UC_PLIST="$HOME/Library/LaunchAgents/local.uc.watch.plist"
@@ -1136,6 +1810,9 @@ uc_self() {
 cmd_agent() {
   case "${1:-status}" in
     on|install)
+      local watch_sec="${2:-10}"
+      case "$watch_sec" in ''|*[!0-9]*) watch_sec=10 ;; esac
+      [ "$watch_sec" -lt 5 ] && watch_sec=5
       mkdir -p "$(dirname "$UC_PLIST")" "$(dirname "$UC_WATCH_LOG")"
       local self; self=$(uc_self)
       cat > "$UC_PLIST" <<EOF
@@ -1148,7 +1825,7 @@ cmd_agent() {
     <array>
         <string>$self</string>
         <string>watch</string>
-        <string>20</string>
+        <string>$watch_sec</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
@@ -1158,8 +1835,10 @@ cmd_agent() {
 </plist>
 EOF
       launchctl bootout "gui/$(id -u)/$UC_LABEL" 2>/dev/null
+      sleep 0.5
+      touch "$UC_WATCH_LOG"
       if launchctl bootstrap "gui/$(id -u)" "$UC_PLIST" 2>/dev/null; then
-        printf "%s✓%s 守候服务已启动（日志：%s）\n" "$GRN" "$RST" "$UC_WATCH_LOG"
+        printf "%s✓%s 守候服务已启动（每 %s 秒 · 日志：%s）\n" "$GRN" "$RST" "$watch_sec" "$UC_WATCH_LOG"
       else
         printf "%s·%s 已写入 %s，下次登录自动加载\n" "$YEL" "$RST" "$UC_PLIST"
         printf "  %s想马上生效：launchctl bootstrap gui/\$(id -u) \"%s\"%s\n" "$DIM" "$UC_PLIST" "$RST"
@@ -1175,15 +1854,20 @@ EOF
         printf "守候服务：已安装（%s）\n" "$UC_PLIST"
         if launchctl print "gui/$(id -u)/$UC_LABEL" >/dev/null 2>&1; then
           printf "  运行状态：%s运行中%s\n" "$GRN" "$RST"
+          if [ -f "$UC_WATCH_LOG" ]; then
+            printf "  日志：%s（%s）\n" "$UC_WATCH_LOG" "$(date -r "$UC_WATCH_LOG" '+%m-%d %H:%M')"
+          else
+            printf "  %s⚠%s 日志文件缺失（进程可能仍向已删除的旧文件写入），执行 %suc agent on%s 重建\n" \
+              "$YEL" "$RST" "$CYA" "$RST"
+          fi
         else
           printf "  运行状态：%s未运行%s\n" "$YEL" "$RST"
         fi
-        [ -f "$UC_WATCH_LOG" ] && printf "  日志：%s（%s）\n" "$UC_WATCH_LOG" "$(date -r "$UC_WATCH_LOG" '+%m-%d %H:%M')"
       else
         printf "守候服务：未安装\n"
         printf "  %s→ %suc agent on%s%s 装上，开机自动守候%s\n" "$DIM" "$CYA" "$RST" "$DIM" "$RST"
       fi
-      printf "用法：uc agent on|off\n" ;;
+      printf "用法：uc agent on [秒]|off\n" ;;
   esac
 }
 
@@ -1195,10 +1879,11 @@ usage() {
   ${BOLD}uc${RST} — 通用控制体检与自愈  v$VERSION
 
   ${BOLD}用法${RST}
-    uc                      体检报告
-    uc fix                  重置通用控制（结束进程，系统会自动拉起）
-    uc watch [秒]           守候模式，掉线或排列被打乱时自动恢复（默认 15 秒）
-    uc agent on|off         开机自动守候的 launchd 服务
+    uc                      体检报告（含 5GHz/AWDL 信道、蓝牙丢包、近 30m 断链）
+    uc rf [分]              射频与链路压测快照（调路由器/USB 前后对比）
+    uc fix [--deep]         重置通用控制（--deep 同时刷新 rapportd 设备表）
+    uc watch [秒]           守候模式（休眠唤醒 + -6727 分级自愈 + 排列/模式/游戏守护）
+    uc agent on [秒]|off    开机自动守候的 launchd 服务
     uc mouse                鼠标在 iPad 上的手感排查（滚轮反向 / 不顺）
     uc ipad                 iPad 的逻辑位置现在在哪（只读）
     uc arrange save         把当前显示器排列存成快照
@@ -1206,11 +1891,20 @@ usage() {
     uc arrange              查看排列与快照的差异
     uc arrange auto off     关闭守候时的自动还原
     uc arrange uc edges     解码通用控制配置里的边表（只读）
+    uc mode                 查看显示模式与快照的差异
+    uc mode save            把当前显示模式存成快照
+    uc mode apply           把显示模式贴回快照
     uc log [分]             查看最近日志（默认 60 分钟）
 
   ${BOLD}关于排列${RST}
     重连、唤醒、插拔显示器之后，macOS 常把副屏「重新居中」甚至丢到主屏外面。
-    快照存在 ~/.config/uc/arrange.tsv，还原时会永久写回显示配置。
+    快照存在 ~/.config/uc/arrange.tsv，还原时按会话级提交，不落盘。
+
+  ${BOLD}关于模式${RST}
+    快照存在 ~/.config/uc/mode.tsv。排列还原走的是 CGCompleteDisplayConfiguration
+    ——一次整份显示配置事务提交，会把各屏当下的模式一起捕获。所以在提交排列
+    之前，守候会先确认模式没掉档，掉了先拉回。唤醒后也会先等 30 秒再动手，
+    避开 4K@160Hz 链路重训练的窗口。
 
   ${BOLD}关于 iPad 的位置${RST}
     通用控制下的 iPad 不是显示器，没有 displayID，命令行改不了它的位置，
@@ -1227,12 +1921,14 @@ EOF
 
 case "${1:-check}" in
   check|"")  cmd_check ;;
-  fix|reset) cmd_fix ;;
+  rf)        cmd_rf "$2" ;;
+  fix|reset) cmd_fix "$2" ;;
   watch)     cmd_watch "$2" ;;
   mouse)     cmd_mouse ;;
   ipad)      ipad_position ;;
-  agent)     cmd_agent "$2" ;;
+  agent)     shift; cmd_agent "$@" ;;
   arrange)   shift; cmd_arrange "$@" ;;
+  mode)      shift; cmd_mode "$@" ;;
   log)       cmd_log "$2" ;;
   -h|--help|help) usage ;;
   -v|--version) echo "uc $VERSION" ;;

@@ -55,6 +55,14 @@ if [ -x "$ROOT/tools/ucdisplay" ]; then
 else
   echo "   命令行工具/uc（缺 ucdisplay，arrange 功能不可用）"
 fi
+if [ -x "$ROOT/tools/ucmode" ]; then
+  install -m 755 "$ROOT/tools/ucmode" "$STAGE/命令行工具/ucmode"
+  echo "   命令行工具/ucmode"
+fi
+if [ -f "$ROOT/tools/ucmode-cgs" ]; then
+  install -m 755 "$ROOT/tools/ucmode-cgs" "$STAGE/命令行工具/ucmode-cgs"
+  echo "   命令行工具/ucmode-cgs"
+fi
 
 install -m 755 "$DIST_DIR/payload/安装命令行工具.command" "$STAGE/"
 install -m 644 "$DIST_DIR/payload/使用说明.txt" "$STAGE/"

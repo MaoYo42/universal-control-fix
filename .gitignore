@@ -3,6 +3,8 @@
 *.tar.gz
 
 # 构建产物
+__pycache__/
 menu/build/
 dist/stage/
 dist/*.dmg
+hardware/mac/uc-bridge

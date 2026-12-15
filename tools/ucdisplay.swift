@@ -87,7 +87,7 @@ func applyOrigin(_ id: CGDirectDisplayID, _ x: Int, _ y: Int, permanent: Bool) -
     }
     let r = CGConfigureDisplayOrigin(c, id, Int32(x), Int32(y))
     if r != .success {
-        CGCompleteDisplayConfiguration(c, .forSession)
+        CGCancelDisplayConfiguration(c)
         FileHandle.standardError.write("设置位置失败（错误码 \(r.rawValue)）\n".data(using: .utf8)!)
         return 6
     }

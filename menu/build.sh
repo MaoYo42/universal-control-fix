@@ -21,7 +21,7 @@ APP="$BUILD/UCMenu.app"
 DEST="$HOME/Applications/UCMenu.app"
 PLIST="$HOME/Library/LaunchAgents/local.uc.menu.plist"
 LABEL="local.uc.menu"
-VERSION="1.4.0"
+VERSION="1.6.0"
 
 uninstall() {
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
@@ -191,12 +191,15 @@ echo "已生成：$APP"
 if [ "${1:-}" = "--install" ]; then
   mkdir -p "$HOME/Applications" "$(dirname "$PLIST")"
 
-  # 必须先停掉旧实例再动 bundle。
-  # 反过来做的话，正在运行的进程会在签名被替换的瞬间收到
-  # SIGKILL (Code Signature Invalid / Launch Constraint Violation)，
-  # 看起来像崩溃，实际是升级流程自己把进程杀了。
+  # 必须先从 launchd 卸载再杀进程、最后才动 bundle！
+  # 否则 KeepAlive=true 会在 rm -rf / cp -R 期间把旧进程瞬间拉起，
+  # 导致 SIGKILL (Code Signature Invalid) 崩溃，且后续 bootstrap 失败并拉出双实例。
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
   pkill -f "UCMenu.app/Contents/MacOS/UCMenu" 2>/dev/null || true
-  sleep 0.5
+  for _i in 1 2 3 4 5 6 7 8; do
+    pgrep -f "UCMenu.app/Contents/MacOS/UCMenu" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
 
   rm -rf "$DEST"
   cp -R "$APP" "$DEST"

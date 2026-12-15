@@ -42,6 +42,12 @@ install -m 755 "$SRC/uc" "$BIN_DIR/uc" && echo "· 已安装 $BIN_DIR/uc"
 if [ -f "$SRC/ucdisplay" ]; then
   install -m 755 "$SRC/ucdisplay" "$BIN_DIR/ucdisplay" && echo "· 已安装 $BIN_DIR/ucdisplay"
 fi
+if [ -f "$SRC/ucmode" ]; then
+  install -m 755 "$SRC/ucmode" "$BIN_DIR/ucmode" && echo "· 已安装 $BIN_DIR/ucmode"
+fi
+if [ -f "$SRC/ucmode-cgs" ]; then
+  install -m 755 "$SRC/ucmode-cgs" "$BIN_DIR/ucmode-cgs" && echo "· 已安装 $BIN_DIR/ucmode-cgs"
+fi
 
 # ── 3. PATH ──
 case ":$PATH:" in

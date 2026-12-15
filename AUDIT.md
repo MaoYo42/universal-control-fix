@@ -339,20 +339,20 @@ open ~/Applications/UCMenu.app                # 自检完再拉起来
 
 ---
 
-## 四、留给下次的问题
+## 五、2026-12-15 全面审计与 v1.6.0 修复记录
 
-- `run()` 不并发读管道，输出超过管道缓冲区（约 64KB）会死锁到超时。
-  目前最长的输出是 `system_profiler SPBluetoothDataType`（实测约 2KB），
-  蓝牙设备极多时理论上会踩到。要彻底解决得改成边读边等。
-- `stateSignature()` 用 `shortcuts.count` 而不是集合内容，
-  快捷指令改名但数量不变时菜单不会刷新。
-- `uc watch` 的自动还原每触发一次都会 `--permanent` 写一次显示配置，
-  `com.apple.windowserver.displays.*.plist` 里的历史记录会持续增长。
-  现在有 60 秒稳定判定 + 600 秒冷却兜着，但长期跑还是要观察。
-- **iPad 的逻辑位置仍然只能手动拖。** `uc ipad` 只读，能告诉你它被放在哪、
-  是不是又回到 `(0,0)` 和主屏重叠了，但改不了。理论上的路径有两条，
-  都不划算：① 逆向 `CGSConfigureDisplayOrigin` 之类的私有 API，看能不能
-  用一个「没有 displayID 的 UUID」配置；② 直接改 windowserver 的 plist
-  再重启 WindowServer（等于注销重登）。如果以后真要试，先确认改完
-  iPad 位置会不会被系统在下一次连接时覆盖掉——这次的教训就是
-  「写进去了」不等于「生效了」。
+本次对实机运行状态（`Mac16,10` / macOS 27.2.1）与仓库代码进行了端到端取证，发现并修复以下问题：
+
+1. **P0 — 仓库与实机严重漂移（影子版本 v1.5.0）**：`~/bin/uc` 已迭代至 `v1.5.0`（含 `uc mode`、`ucmode-cgs`、游戏模式自动切档、30s 唤醒防抖），但仓库停在 `v1.4.0`。已将 `v1.5.0` 完整同步回仓库，补齐 `tools/ucmode.swift`（通用二进制）与 `tools/ucmode-cgs`（默认改为会话级提交，防止崩溃钉盘）。
+2. **P0 — 守候缺失日常链路保活 & 游离日志 inode**：`uc watch` 原本只在整机休眠唤醒时重启 UC；且 `~/Library/Logs/uc-watch.log` 被删后运行中进程继续往已删除 inode 写。现已加入每 60s 轻量抽检 `-6727` 连续故障的分级自愈（含 `rapportd` 刷新 + 300s 冷却），并在 `uc agent` 检测日志缺失、在 `uc agent on` 先 `bootout` + 重建日志再启动。
+3. **P1 — `menu/build.sh --install` 缺 `launchctl bootout`**：`pkill` 会被 `KeepAlive` 秒拉起造成替换 bundle 竞态与双实例。已修正为先 `bootout` 再确认退出、最后替换并 `bootstrap`。
+4. **P1 — `UCMenu.swift` 回归项与历史遗留全清**：
+   - `showMouseHelp()` 消除主线程同步 `defaults` 子进程，改用进程内 `CFPreferencesCopyAppValue`；
+   - `run()` 改为后台线程并发读管道，彻底消除 64KB 缓冲死锁；
+   - `stateSignature()` 改为有序集合内容而非 `.count`；
+   - `quickReconnect()` 严格校验 `newPid != oldPid` 并在失败时给出告警图标，新增「深度重置（含 rapportd）」与「射频与链路快照…」。
+5. **P1 — `uc` 诊断盲区补全 & 细节 Bug 修复**：
+   - 补齐 5GHz/AWDL 社交信道（CN=149）对齐检测、Wi-Fi CCA/底噪、蓝牙 A2DP 重传率（`ReTx/NoSync`）、USB 3.x + 2.4GHz 接收器检测、`anri1` 有线通道、近 30 分钟 `-6727`/`BLE device lost` 统计，并新增 `uc rf` 对比命令；
+   - 修复 `reset_uc()` 未校验 `new != old`、`dup_subnets()` 误过滤 `/15` 等 CIDR、`tools/ucdisplay.swift` 错误路径误调 `CGCompleteDisplayConfiguration`（改为 `CGCancelDisplayConfiguration`）。
+6. **硬件演进预留**：在 `hardware/` 下新增 ESP32-S3 双 Type-C 原生有线 USB-HID 桥接固件、BOM 选型与 Mac 端 `uc-bridge.swift` 守护原型。
+

@@ -13,6 +13,8 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$HOME/bin"
 DEST="$BIN_DIR/uc"
 DEST_DISPLAY="$BIN_DIR/ucdisplay"
+DEST_MODE="$BIN_DIR/ucmode"
+DEST_MODE_CGS="$BIN_DIR/ucmode-cgs"
 PLIST="$HOME/Library/LaunchAgents/local.uc.watch.plist"
 LOG_FILE="$HOME/Library/Logs/uc-watch.log"
 LABEL="local.uc.watch"
@@ -30,6 +32,14 @@ uninstall() {
   if [ -f "$DEST_DISPLAY" ]; then
     rm -f "$DEST_DISPLAY"
     echo "已删除 $DEST_DISPLAY"
+  fi
+  if [ -f "$DEST_MODE" ]; then
+    rm -f "$DEST_MODE"
+    echo "已删除 $DEST_MODE"
+  fi
+  if [ -f "$DEST_MODE_CGS" ]; then
+    rm -f "$DEST_MODE_CGS"
+    echo "已删除 $DEST_MODE_CGS"
   fi
   echo "卸载完成"
   exit 0
@@ -69,6 +79,29 @@ elif command -v swiftc >/dev/null 2>&1 && [ -f "$SRC_DIR/tools/ucdisplay.swift" 
   rm -rf "$_t"
 else
   echo "提示：未找到 ucdisplay，uc arrange 相关功能不可用"
+fi
+
+# 显示模式组件（uc mode / 游戏自动切档）
+if [ -x "$SRC_DIR/tools/ucmode" ]; then
+  install -m 755 "$SRC_DIR/tools/ucmode" "$DEST_MODE"
+  echo "已安装：$DEST_MODE"
+elif command -v swiftc >/dev/null 2>&1 && [ -f "$SRC_DIR/tools/ucmode.swift" ]; then
+  _tm=$(mktemp -d)
+  if swiftc -O -target arm64-apple-macos12.0 -o "$_tm/a" "$SRC_DIR/tools/ucmode.swift" \
+       -framework CoreGraphics -framework ColorSync 2>/dev/null \
+     && swiftc -O -target x86_64-apple-macos14.0 -o "$_tm/b" "$SRC_DIR/tools/ucmode.swift" \
+       -framework CoreGraphics -framework ColorSync 2>/dev/null \
+     && lipo -create "$_tm/a" "$_tm/b" -output "$DEST_MODE" 2>/dev/null; then
+    chmod 755 "$DEST_MODE"
+    echo "已编译并安装：$DEST_MODE（$(lipo -archs "$DEST_MODE")）"
+  else
+    echo "提示：ucmode 编译失败，uc mode 相关功能不可用"
+  fi
+  rm -rf "$_tm"
+fi
+if [ -f "$SRC_DIR/tools/ucmode-cgs" ]; then
+  install -m 755 "$SRC_DIR/tools/ucmode-cgs" "$DEST_MODE_CGS"
+  echo "已安装：$DEST_MODE_CGS"
 fi
 
 # 确认 PATH 里有 ~/bin

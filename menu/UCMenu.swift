@@ -24,7 +24,20 @@ let home = NSHomeDirectory() as NSString
 let cfgDir = home.appendingPathComponent(".config/uc")
 let cfgFile = (cfgDir as NSString).appendingPathComponent("menu.conf")
 let arrangeFile = (cfgDir as NSString).appendingPathComponent("arrange.tsv")
-let ucBin = home.appendingPathComponent("bin/uc")
+
+func resolveUCBin() -> String {
+    let candidates = [
+        home.appendingPathComponent("bin/uc"),
+        "/usr/local/bin/uc",
+        "/opt/homebrew/bin/uc",
+    ]
+    for p in candidates where FileManager.default.isExecutableFile(atPath: p) {
+        return p
+    }
+    return candidates[0]
+}
+
+let ucBin = resolveUCBin()
 
 // ─────────────────────────── 配置 ───────────────────────────
 
@@ -80,6 +93,14 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 5) -> (Int32,
     p.standardError = pipe
     do { try p.run() } catch { return (-1, "") }
 
+    // 边读边等：必须并发清空管道，否则子进程输出超过 64KB 会写满 pipe 死锁直到超时
+    var outData = Data()
+    let readDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        outData = pipe.fileHandleForReading.readDataToEndOfFile()
+        readDone.signal()
+    }
+
     let deadline = Date().addingTimeInterval(timeout)
     while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
 
@@ -93,9 +114,9 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 5) -> (Int32,
         if p.isRunning { kill(p.processIdentifier, SIGKILL) }
     }
 
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    let out = String(data: data, encoding: .utf8) ?? ""
     p.waitUntilExit()
+    _ = readDone.wait(timeout: .now() + 1.0)
+    let out = String(data: outData, encoding: .utf8) ?? ""
     return (p.terminationStatus, out)
 }
 
@@ -265,34 +286,71 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     /// 重新握手：杀掉通用控制进程再拉起来，让 iPad 重新协商一次。
+    /// deep=true 时先刷新 rapportd（修复 RPErrorDomain -6727 / 设备表失步）。
     ///
-    /// pid 现场用 pgrep 查，不用 state 里的缓存 —— 缓存最多滞后 4 秒，
-    /// 这段时间里进程可能已经被系统重启或用户手动退出了。
-    func quickReconnect() {
+    /// 严格校验新 PID != 旧 PID，绝不假报成功。
+    func quickReconnect(deep: Bool = false) {
         guard !reconnecting else { return }
         reconnecting = true
-        // 立刻给反馈：图标换成同步箭头并变暗，否则按下去要等 1 秒多才看得出反应
-        setIcon("arrow.triangle.2.circlepath", tip: "正在重新握手…", dim: true)
+        let tipBusy = deep ? "正在深度重置（rapportd + 通用控制）…" : "正在重新握手…"
+        setIcon("arrow.triangle.2.circlepath", tip: tipBusy, dim: true)
 
         DispatchQueue.global(qos: .userInitiated).async {
+            if deep {
+                let (_, rp0) = run("/usr/bin/pgrep", ["-x", "rapportd"], timeout: 3)
+                let rpid = rp0.split(separator: "\n").first.map(String.init) ?? ""
+                if !rpid.isEmpty {
+                    run("/bin/kill", ["-TERM", rpid], timeout: 3)
+                    var rnew = ""
+                    for _ in 0..<10 {
+                        Thread.sleep(forTimeInterval: 0.3)
+                        let (_, rp1) = run("/usr/bin/pgrep", ["-x", "rapportd"], timeout: 2)
+                        let cand = rp1.split(separator: "\n").first.map(String.init) ?? ""
+                        if !cand.isEmpty && cand != rpid { rnew = cand; break }
+                    }
+                    if rnew.isEmpty {
+                        run("/bin/kill", ["-9", rpid], timeout: 3)
+                    }
+                    Thread.sleep(forTimeInterval: 1.2)
+                }
+            }
+
             let (_, pg0) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 3)
-            let pid = pg0.split(separator: "\n").first.map(String.init) ?? ""
+            let oldPid = pg0.split(separator: "\n").first.map(String.init) ?? ""
 
-            if !pid.isEmpty {
-                run("/bin/kill", ["-9", pid], timeout: 3)
-                Thread.sleep(forTimeInterval: 1.2)
+            if !oldPid.isEmpty {
+                run("/bin/kill", ["-9", oldPid], timeout: 3)
             }
-            let (_, pg1) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 3)
-            if pg1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+
+            var newPid = ""
+            for _ in 0..<12 {
+                Thread.sleep(forTimeInterval: 0.3)
+                let (_, pg1) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 2)
+                let cand = pg1.split(separator: "\n").first.map(String.init) ?? ""
+                if !cand.isEmpty && cand != oldPid { newPid = cand; break }
+            }
+            if newPid.isEmpty {
                 run("/usr/bin/open", ["-a", kUCApp], timeout: 5)
+                for _ in 0..<6 {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    let (_, pg2) = run("/usr/bin/pgrep", ["-f", kUCPattern], timeout: 2)
+                    let cand = pg2.split(separator: "\n").first.map(String.init) ?? ""
+                    if !cand.isEmpty && cand != oldPid { newPid = cand; break }
+                }
             }
 
+            let ok = !newPid.isEmpty
             DispatchQueue.main.async {
                 self.reconnecting = false
                 let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-                self.setIcon("keyboard", tip: "通用控制 · 最近重连 \(f.string(from: Date()))", dim: false)
-                // 刚拉起来的进程要一两秒才出现，别立刻刷新把自己标成「未运行」
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refreshFast() }
+                let t = f.string(from: Date())
+                if ok {
+                    let label = deep ? "深度重置完成" : "最近重连"
+                    self.setIcon("keyboard", tip: "通用控制 · \(label) \(t) (pid \(newPid))", dim: false)
+                } else {
+                    self.setIcon("exclamationmark.triangle", tip: "通用控制 · 重连失败 \(t)（请检查系统设置）", dim: false)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refreshFast() }
             }
         }
     }
@@ -413,7 +471,7 @@ final class Controller: NSObject, NSMenuDelegate {
     /// 但会白白制造对象和两次 stat 系统调用，而且会让菜单有细微抖动。
     func stateSignature() -> String {
         var s = "\(state.pid)|\(state.ipad)|\(state.shareOn.map(String.init) ?? "-")"
-        s += "|\(state.shortcuts.count)"
+        s += "|" + state.shortcuts.sorted().joined(separator: ",")
         s += "|\(state.ledger?.timeIntervalSince1970 ?? 0)"
         s += "|\(state.arrange.hasSnapshot ? 1 : 0)"
         s += "|" + state.arrange.moved.joined(separator: ";")
@@ -481,6 +539,16 @@ final class Controller: NSObject, NSMenuDelegate {
         let re = NSMenuItem(title: "重新握手（重启通用控制）", action: #selector(doRestart), keyEquivalent: "r")
         re.target = self
         menu.addItem(re)
+
+        let deepRe = NSMenuItem(title: "深度重置（含 rapportd · 修 -6727）", action: #selector(doDeepRestart), keyEquivalent: "R")
+        deepRe.keyEquivalentModifierMask = [.command, .shift]
+        deepRe.target = self
+        menu.addItem(deepRe)
+
+        let rfItem = NSMenuItem(title: "射频与链路快照…", action: #selector(showRFReport), keyEquivalent: "")
+        rfItem.target = self
+        rfItem.isEnabled = FileManager.default.isExecutableFile(atPath: ucBin)
+        menu.addItem(rfItem)
 
         // 单击图标的行为：默认直接重连，关掉之后单击就只是弹菜单
         let clickItem = NSMenuItem(title: "单击图标直接重连",
@@ -580,7 +648,27 @@ final class Controller: NSObject, NSMenuDelegate {
     }
 
     /// 菜单项「重新握手」和图标左键走同一条链路，行为与反馈保持一致
-    @objc func doRestart() { quickReconnect() }
+    @objc func doRestart() { quickReconnect(deep: false) }
+    @objc func doDeepRestart() { quickReconnect(deep: true) }
+
+    @objc func showRFReport() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (_, out) = run(ucBin, ["rf"], timeout: 25)
+            let text = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                let a = NSAlert()
+                a.messageText = "射频与链路快照"
+                a.informativeText = text.isEmpty ? "采集失败，请在终端执行 uc rf 查看。" : text
+                a.addButton(withTitle: "知道了")
+                a.addButton(withTitle: "复制成文本")
+                if a.runModal() == .alertSecondButtonReturn {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(a.informativeText, forType: .string)
+                }
+            }
+        }
+    }
 
     func runShortcut(_ name: String) {
         guard !name.isEmpty else { return }
@@ -604,11 +692,17 @@ final class Controller: NSObject, NSMenuDelegate {
     /// Mac 只负责转发事件，怎么解释是 iPadOS 的事 —— 所以得去 iPad 上调。
     /// 苹果把这几项散在三个地方，按顺序走一遍。
     @objc func showMouseHelp() {
-        let (_, out) = run("/usr/bin/defaults", ["read", "-g", "com.apple.swipescrolldirection"], timeout: 3)
-        let v = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 进程内直接读系统偏好，不在主线程 fork 外部进程
+        let rawNat = CFPreferencesCopyAppValue("com.apple.swipescrolldirection" as CFString,
+                                               kCFPreferencesAnyApplication)
         let macNatural: String
-        if v.isEmpty { macNatural = "开启（默认）" }
-        else { macNatural = (v == "1") ? "开启" : "关闭" }
+        if let b = rawNat as? Bool {
+            macNatural = b ? "开启" : "关闭"
+        } else if let n = rawNat as? NSNumber {
+            macNatural = (n.intValue != 0) ? "开启" : "关闭"
+        } else {
+            macNatural = "开启（默认）"
+        }
 
         let a = NSAlert()
         a.messageText = "iPad 上的鼠标手感由 iPad 自己决定"

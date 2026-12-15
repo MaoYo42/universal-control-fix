@@ -93,17 +93,19 @@ launchctl bootout gui/$(id -u)/local.uc.watch   # 本次登录内停止
 
 | 命令 | 作用 |
 |---|---|
-| `uc` | 体检报告，列出所有影响通用控制的环节 |
-| `uc fix` | 重置通用控制，约 1 秒 |
-| `uc watch [秒]` | 守候模式，**休眠唤醒后自动重置**，并监控 awdl0 / VPN 变化、显示器排列漂移 |
+| `uc` | 体检报告（含 Wi-Fi/AWDL 信道对齐、空口 CCA、蓝牙重传率、近 30m 断链） |
+| `uc rf [分]` | 射频与链路压测快照（调路由器/USB 位置前后对比用） |
+| `uc fix [--deep]` | 重置通用控制（`--deep` 连同 `rapportd` 设备表一起刷新，修 `-6727`） |
+| `uc watch [秒]` | 守候模式：唤醒重置 + `-6727` 分级自愈 + 排列/显示模式/游戏自动切档 |
 | `uc arrange save` | 把当前显示器排列存成快照 |
-| `uc arrange apply` | 把排列贴回快照（永久写入，重连后仍保留） |
+| `uc arrange apply` | 把排列贴回快照（会话级提交，避免捕获降级模式钉盘） |
 | `uc arrange` | 查看排列与快照的差异 |
 | `uc arrange auto off` | 关闭守候时的自动还原 |
+| `uc mode [save\|apply]` | 显示器分辨率/刷新率快照与掉档自动拉回 |
 | `uc ipad` | iPad 的逻辑位置现在被系统放在哪（只读） |
 | `uc arrange uc edges` | 把通用控制配置里的「设备↔显示器」边表解码成人能看的（只读） |
 | `uc log [分]` | 查看最近通用控制日志 |
-| `uc agent on\|off` | 开机自动守候的 launchd 服务 |
+| `uc agent on [秒]\|off` | 开机自动守候的 launchd 服务 |
 | `uc mouse` | 鼠标在 iPad 上滚轮反向 / 不顺的排查清单 |
 
 ## 菜单栏程序
@@ -329,7 +331,13 @@ uc fix
 ./install.sh --uninstall
 ```
 
-## 其他方案（不适用本机的，供参考）
+## 硬件桥接方案（ESP32-S3，绕开通用控制终极方案）
+
+实机抓包证实：即使 iPad 插着 USB-C 线（数据面走 `anri1`），苹果仍在 `rapportd` 控制面写死了 `< BLE AWDL ForceAWDL NoUSB >`，桌面 2.4GHz / 5GHz 干扰会随时导致 `BLE device lost` 与 `RPErrorDomain -6727`。
+
+如果你的 iPad 固定摆在显示器下方且追求零断连，项目已在 [hardware/README.md](hardware/README.md) 预留了完整的 **ESP32-S3 双 Type-C 原生有线 USB-HID 桥接方案**（含 BOM 清单、Arduino 固件与 Mac 端 `uc-bridge` 底部边缘穿越守护原型），可一并解决断连、iPad 坐标重置和滚轮手感问题。
+
+## 其他方案（供参考）
 
 - **硬件桥**：`lockekk/dshare-hid`（295★）用 ESP32-C3（约 20 元）把键鼠转成蓝牙 HID 发给 iPad，完全绕开通用控制。iPadOS 不允许后台应用拦截系统级 HID 事件，所以纯软件方案在 iPad 上不存在。
 - **随航**：iPad 当副屏，Mac 键鼠直接操作 iPad App。稳定性通常比通用控制好，但没有「两台独立设备」的体验。
