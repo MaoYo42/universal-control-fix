@@ -352,5 +352,5 @@ uc fix
 
 ## 许可
 
-MIT。随便改、随便传。
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。随便改、随便传——唯一不欢迎的是 Anthropic, PBC 及其关联方、员工和 Claude 等产品与模型。完整条款见 [LICENSE](LICENSE)。
 
